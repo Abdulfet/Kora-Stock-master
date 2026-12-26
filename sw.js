@@ -2,9 +2,38 @@
 // ኮራ ስቶክ (Kora Stock) — Atomic Network-First Service Worker (sw.js — v51)
 // Exact asset manifest matching repository files (Zero 404 / Zero Stale Rollback)
 // =============================================================================
-const SHELL_CACHE = 'korastock-shell-v51-workspace-auth-rc1';
-const CDN_CACHE = 'korastock-cdn-v51-workspace-auth-rc1';
-const VOICE_CACHE = 'korastock-voice-v51';
+// CacheStorage is shared by an origin; a repository-path change creates a new
+// service-worker registration. Never reuse or delete another scope's cache.
+const SCOPE = new URL(self.registration.scope);
+const CACHE_PREFIX = 'korastock-scope:' + encodeURIComponent(SCOPE.href) + ':';
+const SHELL_CACHE = CACHE_PREFIX + 'korastock-shell-v51-rename-rc1';
+const CDN_CACHE = CACHE_PREFIX + 'korastock-cdn-v51-rename-rc1';
+const VOICE_CACHE = CACHE_PREFIX + 'korastock-voice-v51';
+const INDEX = new URL('./index.html', SCOPE).href;
+
+function safePublic(res, url) {
+  if (!res || !res.ok || res.status !== 200 || res.redirected || res.type === 'opaque') return false;
+  const path = new URL(url, SCOPE).pathname;
+  const type = res.headers.get('content-type') || '';
+  if (path.endsWith('/') || path.endsWith('.html')) return /^text\/html\b/i.test(type);
+  if (path.endsWith('.js')) return /^(application|text)\/(javascript|ecmascript|x-javascript)\b/i.test(type);
+  if (path.endsWith('.css')) return /^text\/css\b/i.test(type);
+  if (path.endsWith('.json')) return /^(application\/(manifest\+json|json))\b/i.test(type);
+  if (path.endsWith('.svg')) return /^image\/svg\+xml\b/i.test(type);
+  if (path.endsWith('.mp3')) return /^audio\/(mpeg|mp3)\b/i.test(type);
+  return false;
+}
+function publicFetch(url) {
+  return fetch(url, { cache:'no-store', credentials:'omit', redirect:'manual' });
+}
+function unavailableStatic(req) {
+  // An explicit HTTP error, redirect or wrong MIME is not an offline signal.
+  // Never start a cached operational client at a removed/redirected old path.
+  if (req.mode === 'navigate') return new Response(
+    '<!doctype html><html lang="am"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoraStock</title><main><h1>የገጹ አድራሻ አልተረጋገጠም / App address unavailable</h1><p>ያልተላኩ ሥራዎችን አያጥፉ። የአፑን ዳታ አይሰርዙ። የተረጋገጠውን አድራሻ ይጠይቁ።</p><p>Keep unsent records and site data. Ask for the verified address; do not re-enter posted documents or clear this browser.</p></main></html>',
+    {status:503,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}});
+  return new Response('', {status:503,statusText:'Static resource unavailable'});
+}
 
 const SHELL_ASSETS = [
   './',
@@ -46,9 +75,10 @@ self.addEventListener('install', (event) => {
     caches.open(SHELL_CACHE).then(async (cache) => {
       await Promise.all(
         SHELL_ASSETS.map(async (url) => {
-          const res = await fetch(url, { cache: 'no-store' });
-          if (!res.ok) throw new Error(`Precache failed: ${url} (${res.status})`);
-          await cache.put(url, res);
+          const absolute = new URL(url, SCOPE).href;
+          const res = await publicFetch(absolute);
+          if (!safePublic(res, absolute)) throw new Error(`Precache failed: ${url} (${res.status})`);
+          await cache.put(absolute, res);
         })
       );
     })
@@ -62,7 +92,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => /^korastock-(shell|cdn|voice)-v\d+(?:-|$)/.test(k) && k !== SHELL_CACHE && k !== CDN_CACHE && k !== VOICE_CACHE)
+            .filter((k) => k.startsWith(CACHE_PREFIX) && k !== SHELL_CACHE && k !== CDN_CACHE && k !== VOICE_CACHE)
             .map((k) => caches.delete(k))
         )
       )
@@ -112,13 +142,13 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Same-origin Studio Amharic Voice Clips (/voice/*.mp3): Cache-First for <10ms offline tally
-  if (url.pathname.includes('/voice/') && url.pathname.startsWith(new URL('./voice/', self.registration.scope).pathname) && url.pathname.endsWith('.mp3')) {
+  if (url.pathname.includes('/voice/') && url.pathname.startsWith(new URL('./voice/', SCOPE).pathname) && url.pathname.endsWith('.mp3')) {
     event.respondWith(
       caches.open(VOICE_CACHE).then((cache) =>
         cache.match(req).then((hit) => {
           if (hit) return hit;
-          return fetch(req).then((res) => {
-            if (res && res.ok) cache.put(req, res.clone());
+          return publicFetch(req.url).then((res) => {
+            if (safePublic(res, req.url)) cache.put(req, res.clone());
             return res;
           }).catch(() => new Response('', { status: 503, statusText: 'Offline' }));
         })
@@ -128,23 +158,24 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Only explicitly listed static files may be cached.
-  if (!SHELL_ASSETS.some(asset=>new URL(asset,self.registration.scope).pathname===url.pathname)) return;
+  if (!SHELL_ASSETS.some(asset=>new URL(asset,SCOPE).pathname===url.pathname)) return;
   // Same-origin App Shell: Strictly Network-First
   event.respondWith(
-    fetch(req, { cache: 'no-store' })
+    publicFetch(req.url)
       .then((res) => {
-        if (res && res.ok) {
+        if (safePublic(res, req.url)) {
           const copy = res.clone();
           caches.open(SHELL_CACHE).then((cache) => cache.put(req, copy));
         }
+        if (!safePublic(res, req.url)) return unavailableStatic(req);
         return res;
       })
-      .catch(() =>
-        caches.match(req).then((cached) => {
-          if (cached) return cached;
-          if (req.mode === 'navigate') return caches.match('./index.html');
-          return new Response('', { status: 503, statusText: 'Offline' });
-        })
-      )
+      .catch(() => caches.open(SHELL_CACHE).then(async cache => {
+        const cached=await cache.match(req.url);
+        if (safePublic(cached, req.url)) return cached;
+        const shell=req.mode==='navigate'?await cache.match(INDEX):null;
+        if (safePublic(shell, INDEX)) return shell;
+        return unavailableStatic(req);
+      }).catch(() => unavailableStatic(req)))
   );
 });

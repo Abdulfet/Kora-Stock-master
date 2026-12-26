@@ -263,7 +263,7 @@
   }
 
   function buildTelegramUri(shareUrl, text) {
-    const u = encodeURIComponent(String(shareUrl || global.location?.href || 'https://abdulfet.github.io/kora-stock/'));
+    const u = encodeURIComponent(K?.safePublicShareUrl?.(shareUrl) || '');
     const t = encodeURIComponent(String(text || ''));
     return `https://t.me/share/url?url=${u}&text=${t}`;
   }
