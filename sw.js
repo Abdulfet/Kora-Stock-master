@@ -2,16 +2,24 @@
 // ኮራ ስቶክ (Kora Stock) — Atomic Network-First Service Worker (sw.js — v51)
 // Exact asset manifest matching repository files (Zero 404 / Zero Stale Rollback)
 // =============================================================================
-const SHELL_CACHE = 'korastock-shell-v51';
-const CDN_CACHE = 'korastock-cdn-v51';
+const SHELL_CACHE = 'korastock-shell-v51-workspace-auth-rc1';
+const CDN_CACHE = 'korastock-cdn-v51-workspace-auth-rc1';
 const VOICE_CACHE = 'korastock-voice-v51';
 
 const SHELL_ASSETS = [
   './',
   './index.html',
+  './auth-onboarding.html',
+  './auth-entry.js',
   './manifest.json',
   './icon.svg',
   './kora-core.js',
+  './kora-auth.js',
+  './kora-auth.css',
+  './kora-auth-config.js',
+  './vendor/supabase.min.js',
+  './kora-workspace.js',
+  './kora-workspace.css',
   './kora-events.js',
   './kora-grid.js',
   './kora-trade.js',
@@ -54,7 +62,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== SHELL_CACHE && k !== CDN_CACHE && k !== VOICE_CACHE)
+            .filter((k) => /^korastock-(shell|cdn|voice)-v\d+(?:-|$)/.test(k) && k !== SHELL_CACHE && k !== CDN_CACHE && k !== VOICE_CACHE)
             .map((k) => caches.delete(k))
         )
       )
@@ -72,6 +80,9 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
   if (!url.protocol.startsWith('http')) return;
+  // OAuth/invite callbacks, authorization headers, signed or query-bearing URLs
+  // are never put in an origin-wide service-worker cache.
+  if (url.search || url.hash || req.headers.has('Authorization') || req.headers.has('apikey')) return;
 
   // Never cache live API, Auth, RPC, or OSRM Routing calls
   if (
@@ -85,6 +96,8 @@ self.addEventListener('fetch', (event) => {
 
   // External CDN libraries & map tiles: Stale-While-Revalidate
   if (url.origin !== self.location.origin) {
+    if (!['script','style','font'].includes(req.destination) ||
+        !['cdn.jsdelivr.net','cdnjs.cloudflare.com','unpkg.com','fonts.googleapis.com','fonts.gstatic.com'].includes(url.hostname)) return;
     event.respondWith(
       caches.open(CDN_CACHE).then((cache) =>
         cache.match(req).then((hit) => {
@@ -99,7 +112,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Same-origin Studio Amharic Voice Clips (/voice/*.mp3): Cache-First for <10ms offline tally
-  if (url.pathname.includes('/voice/') && url.pathname.endsWith('.mp3')) {
+  if (url.pathname.includes('/voice/') && url.pathname.startsWith(new URL('./voice/', self.registration.scope).pathname) && url.pathname.endsWith('.mp3')) {
     event.respondWith(
       caches.open(VOICE_CACHE).then((cache) =>
         cache.match(req).then((hit) => {
@@ -114,6 +127,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Only explicitly listed static files may be cached.
+  if (!SHELL_ASSETS.some(asset=>new URL(asset,self.registration.scope).pathname===url.pathname)) return;
   // Same-origin App Shell: Strictly Network-First
   event.respondWith(
     fetch(req, { cache: 'no-store' })

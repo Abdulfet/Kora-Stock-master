@@ -1,0 +1,30 @@
+name: Synthetic Supabase Auth and Tenant REST Review
+on:
+  workflow_dispatch:
+  push:
+    branches: ['redat/**']
+    paths:
+      - '.github/workflows/supabase-rest-review.yml'
+      - 'tests/supabase-rest-review/**'
+      - 'supabase/review/**'
+permissions:
+  contents: read
+jobs:
+  commerce-real-auth-rest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SUPABASE_TELEMETRY_DISABLED: 'true'
+      SUPABASE_ACCESS_TOKEN: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v3
+        with:
+          version: '3.8.0'
+      - name: Exercise disposable local Supabase stack (no hosted database)
+        run: bash tests/supabase-rest-review/run.sh
