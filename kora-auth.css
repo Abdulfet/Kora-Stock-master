@@ -1,0 +1,65 @@
+/* KoraStock Auth design tokens: scoped to modern gate; no changes to legacy shell. */
+#loginGate.ksa-modern {
+  --ks-auth-bg:#f3f6f7;--ks-auth-surface:#fff;--ks-auth-field:#f9fafb;
+  --ks-auth-text:#172a35;--ks-auth-mut:#526875;--ks-auth-line:#b9c9ce;
+  --ks-auth-primary:#07665d;--ks-auth-primary-text:#fff;--ks-auth-select:#e9f7f2;
+  --ks-auth-focus:#005bb5;--ks-auth-danger:#9a2337;--ks-auth-danger-bg:#fff3f3;
+  background:var(--ks-auth-bg)!important;
+  padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+  align-items:safe center;overflow:auto;overscroll-behavior:contain;
+}
+[data-theme="dark"] #loginGate.ksa-modern{
+  --ks-auth-bg:#10191f;--ks-auth-surface:#192831;--ks-auth-field:#20323b;
+  --ks-auth-text:#eff7f7;--ks-auth-mut:#abbec4;--ks-auth-line:#526b77;
+  --ks-auth-primary:#76d9c6;--ks-auth-primary-text:#073932;--ks-auth-select:#24483e;
+  --ks-auth-focus:#78c8ff;--ks-auth-danger:#ffbed0;--ks-auth-danger-bg:#46222b;
+}
+#loginGate.ksa-modern .ksa-card,[data-theme] #loginGate.ksa-modern .ksa-card{
+  width:100%;max-width:490px;min-width:0;max-height:100%;overflow:auto;color:var(--ks-auth-text);
+  background:var(--ks-auth-surface);border:1px solid var(--ks-auth-line);border-radius:22px;padding:24px;
+  box-shadow:0 3px 12px rgba(0,0,0,.05);
+  display:flex;flex-direction:column;gap:16px;scroll-padding:18px;
+}
+#loginGate .ksa-card[hidden],#loginGate .ksa-error[hidden]{display:none!important;}
+.ksa-card,.ksa-card *{box-sizing:border-box;min-width:0;overflow-wrap:anywhere}
+.ksa-card h1{font-size:clamp(20px,5vw,25px);line-height:1.22;letter-spacing:-.018em;font-weight:750}
+.ksa-card h2{font-size:20px;line-height:1.25;font-weight:720;margin-bottom:3px}
+.ksa-card p,.ksa-card small,.ksa-card .ksa-status{color:var(--ks-auth-mut);font-size:14px;line-height:1.5}
+.ksa-card .ksa-header{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:center;gap:12px}
+.ksa-card .ksa-mark{width:44px;height:44px;display:grid;place-items:center;background:var(--ks-auth-select);border:1px solid var(--ks-auth-line);border-radius:12px;color:var(--ks-auth-primary);font-weight:850;font-size:24px}
+.ksa-card .ksa-prefs{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}
+.ksa-card .ksa-pref{font-size:13px;border:1px solid var(--ks-auth-line);color:var(--ks-auth-text);background:var(--ks-auth-surface);border-radius:10px;padding:8px 13px}
+.ksa-card button,.ksa-card input,.ksa-card select,#loginGate .ksa-return{min-height:44px;min-width:44px;font:inherit}
+.ksa-card button{white-space:normal;text-align:center;cursor:pointer}
+.ksa-card button:disabled,.ksa-card input:disabled,.ksa-card select:disabled{opacity:.72!important;cursor:wait}
+.ksa-card button:focus-visible,.ksa-card input:focus-visible,.ksa-card select:focus-visible{outline:3px solid var(--ks-auth-focus);outline-offset:2px}
+.ksa-card .ksa-form{display:flex;flex-direction:column;gap:12px;min-width:0}
+.ksa-card .ksa-field{display:flex;flex-direction:column;gap:6px}
+.ksa-card label{font-size:13px;font-weight:650;color:var(--ks-auth-text)}
+.ksa-card input,.ksa-card select{display:block;width:100%;padding:11px 12px;border:1px solid var(--ks-auth-line);border-radius:12px;background:var(--ks-auth-field);color:var(--ks-auth-text);font-size:16px;}
+.ksa-card input::placeholder{color:var(--ks-auth-mut)}
+.ksa-card .ksa-segments{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;padding:4px;background:var(--ks-auth-field);border:1px solid var(--ks-auth-line);border-radius:13px}
+.ksa-card .ksa-tab{padding:8px;border:1px solid transparent;color:var(--ks-auth-mut);background:transparent;border-radius:9px;font-size:14px;font-weight:650}
+.ksa-card .ksa-tab[aria-pressed="true"]{color:var(--ks-auth-primary);background:var(--ks-auth-surface);border-color:var(--ks-auth-line)}
+.ksa-card .ksa-button{display:flex;align-items:center;justify-content:center;gap:9px;padding:11px 14px;border-radius:12px;background:var(--ks-auth-surface);border:1px solid var(--ks-auth-line);color:var(--ks-auth-text);font-size:15px;font-weight:700;width:100%}
+.ksa-card .ksa-button.primary{background:var(--ks-auth-primary);color:var(--ks-auth-primary-text);border-color:var(--ks-auth-primary)}
+.ksa-card .ksa-button.google::before{content:"G";font-size:21px;font-weight:780;color:var(--ks-auth-primary)}
+.ksa-card .ksa-link{border:none;color:var(--ks-auth-primary);background:none;text-align:center;font-weight:650;font-size:14px;text-decoration:underline;padding:9px}
+.ksa-card .ksa-field .ksa-link{align-self:flex-end;line-height:1;min-width:72px}
+.ksa-card .ksa-or{color:var(--ks-auth-mut);display:flex;align-items:center;gap:10px;font-size:12px}
+.ksa-card .ksa-or::before,.ksa-card .ksa-or::after{content:"";height:1px;flex:1;background:var(--ks-auth-line)}
+.ksa-card .ksa-progress{list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:0;gap:3px;font-size:12px;color:var(--ks-auth-mut)}
+.ksa-card .ksa-progress li{padding:8px 4px;border-bottom:3px solid var(--ks-auth-line);text-align:center}
+.ksa-card .ksa-progress li.active{color:var(--ks-auth-primary);border-bottom-color:var(--ks-auth-primary)}
+.ksa-card .ksa-path{display:flex;flex-direction:column;align-items:flex-start;gap:4px;width:100%;padding:15px;text-align:left;border:1px solid var(--ks-auth-line);background:var(--ks-auth-field);border-radius:14px;color:var(--ks-auth-text)}
+.ksa-card .ksa-path strong{font-size:16px;line-height:1.35}
+.ksa-card .ksa-path span{font-size:13px;line-height:1.45;color:var(--ks-auth-mut);font-weight:400}
+.ksa-card .ksa-path:hover{border-color:var(--ks-auth-primary)}
+.ksa-card .ksa-error{background:var(--ks-auth-danger-bg);color:var(--ks-auth-danger);border:1px solid var(--ks-auth-danger);border-radius:10px;padding:12px;font-size:14px}
+.ksa-card .ksa-status:empty{display:none}
+.ksa-card meter{width:100%;height:12px;accent-color:var(--ks-auth-primary)}
+.ksa-card .ksa-note{background:var(--ks-auth-select);padding:10px;border-radius:10px}
+@media(max-width:350px){#loginGate.ksa-modern .ksa-card{padding:16px;gap:12px;border-radius:14px}.ksa-card .ksa-header{gap:8px}.ksa-card .ksa-progress{font-size:11px}}
+@media(prefers-reduced-motion:reduce){.ksa-card button{transition:none!important;animation:none!important}}
+
+.ksa-card .ksa-inline-error{color:var(--ks-auth-danger);font-size:12px;font-weight:600}.ksa-card .ksa-inline-error[hidden]{display:none!important}.ksa-card [aria-invalid="true"]{border-color:var(--ks-auth-danger)}

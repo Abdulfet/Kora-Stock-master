@@ -752,6 +752,61 @@
   }
 
   let state = loadState();
+  let workspaceIsolated = false, workspaceSuspended = false, workspaceConflict = false, workspaceEpoch = 0;
+  const legacyRequests = new Set();
+  const isWorkspaceIsolated = () => workspaceIsolated;
+  const getWorkspaceEpoch = () => workspaceEpoch;
+  function assertLegacy(epoch = workspaceEpoch) {
+    if (workspaceIsolated || workspaceSuspended || epoch !== workspaceEpoch) throw new Error('LEGACY_CONTEXT_LOCKED');
+  }
+  function suspendLegacyForModernGate() {
+    if (workspaceIsolated || workspaceSuspended) return;
+    workspaceSuspended=true; ++workspaceEpoch;
+    for(const ctrl of legacyRequests)ctrl.abort();
+    legacyRequests.clear();
+  }
+  function resumeLegacyGate() {
+    if(workspaceIsolated || workspaceConflict) return false;
+    workspaceSuspended=false; ++workspaceEpoch; return true;
+  }
+  function beginWorkspaceIsolation() {
+    if (workspaceIsolated) return;
+    // Persist pending legacy edits exactly once, without attachment eviction.
+    // Never interpret this pre-tenant database or queue as the modern identity's.
+    const durable=readJson(CONFIG.STORE_KEY,null);
+    if(saveDirty && durable && Number(durable._rev||0)>Number(state._rev||0)) {
+      // Do not let a debounce/pagehide overwrite a newer tab. Keep both copies
+      // for explicit owner reconciliation; never replay this backup automatically.
+      workspaceConflict=true;
+      if(saveTimer)clearTimeout(saveTimer);
+      saveTimer=null;
+      const backupKey='korastock.workspace.legacy-conflict.v1:'+Date.now()+':'+uuid();
+      if(writeJson(backupKey,{...state,loggedIn:false}))saveDirty=false;
+      throw new Error('LEGACY_UNSAVED_REVISION_CONFLICT');
+    }
+    if(workspaceConflict)throw new Error('LEGACY_UNSAVED_REVISION_CONFLICT');
+    const preserved=saveDirty?{...state,loggedIn:false,_rev:Math.max(Date.now(),Number(state._rev||0)+1)}
+      :durable?{...durable,loggedIn:false}:null;
+    if(preserved && !writeJson(CONFIG.STORE_KEY,preserved)) throw new Error('LEGACY_STORAGE_UNAVAILABLE');
+    workspaceIsolated = true;
+    ++workspaceEpoch;
+    for (const ctrl of legacyRequests) ctrl.abort();
+    legacyRequests.clear();
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null; saveDirty = false;
+    const fresh = createDefaultState();
+    // No demo inventory, owner or org can be visible in modern context.
+    for (const k of Object.keys(fresh)) {
+      if (Array.isArray(fresh[k])) fresh[k] = [];
+      else if (fresh[k] && typeof fresh[k] === 'object') fresh[k] = {};
+    }
+    fresh.lang = state.lang; fresh.theme = state.theme;
+    fresh.activeUserId = null; fresh.loggedIn = false;
+    state = fresh;
+    attMemCache.clear(); invalidateCaches();
+    try { localStorage.removeItem(CONFIG.SESSION_KEY); } catch {}
+  }
+
   let saveTimer = null;
   let saveDirty = false;
   let stateVersion = 1;
@@ -765,6 +820,7 @@
   }
 
   function flushSaveState() {
+    if (workspaceIsolated || workspaceConflict) return;
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     saveDirty = false;
     state._rev = Math.max(Date.now(), Number(state._rev || 0) + 1);
@@ -780,6 +836,7 @@
   }
 
   function saveState(immediate = false) {
+    if (workspaceIsolated || workspaceConflict) return;
     saveDirty = true;
     invalidateCaches();
     if (immediate) { flushSaveState(); return; }
@@ -803,12 +860,14 @@
     return b && isUuid(b.id) ? b.id : null;
   }
   function getCloudOrgId() {
+    if (workspaceIsolated) return null;
     const sessOrgId = getSession()?.organization?.id || state.org?.id || '';
     return isUuid(sessOrgId) ? sessOrgId : null;
   }
 
   // Safe Cloud Bootstrap Adapter (snake_case Supabase rows -> local camelCase schema)
   function mapCloudBootstrapToState(boot) {
+    if (workspaceIsolated) return false;
     if (!boot || !boot.success) return false;
     if (boot.organization?.id) state.org.id = boot.organization.id;
     const brNameById = {};
@@ -942,6 +1001,7 @@
   // 5. Permissions, Audit Trail, Period Lock & Sequential Counters
   // ---------------------------------------------------------------------------
   function curUser() {
+    if (workspaceIsolated) return null;
     return state.users.find((u) => sameId(u.id, state.activeUserId)) || state.users[0];
   }
   function isOwner() { return curUser()?.roleKey === 'owner'; }
@@ -949,6 +1009,7 @@
   function isQtyOnlyUser() { const p = curUser()?.perms || {}; return !isOwner() && !p.sellPrice && !p.banks && !p.profit; }
 
   function canAccessMainTab(tab) {
+    if (workspaceIsolated) return false;
     if (tab === 'trade') return hasPerm('sellPrice') || hasPerm('banks');
     if (tab === 'market') return state.cfg.modMarket !== false && (hasPerm('sellPrice') || hasPerm('banks'));
     if (tab === 'tally') return state.cfg.counter !== false;
@@ -1043,7 +1104,9 @@
   }
 
   async function hydrateAttachmentsFromIdb() {
+    if (workspaceIsolated) return;
     const db = await openAttDb();
+    if (workspaceIsolated) return;
     if (!db) return;
     // 1. Offload any legacy localStorage attachments into IndexedDB
     const legacy = Object.entries(state.attachments || {});
@@ -1053,6 +1116,7 @@
       if (safe) {
         attMemCache.set(k, safe);
         const ok = await idbPutAtt(k, safe);
+        if (workspaceIsolated) return;
         if (ok) { delete state.attachments[k]; migrated++; }
       } else {
         delete state.attachments[k];
@@ -1067,6 +1131,7 @@
         const req = store.openCursor();
         let added = 0;
         req.onsuccess = (ev) => {
+          if (workspaceIsolated) { resolve(); return; }
           const cur = ev.target.result;
           if (cur) {
             const safe = getSafeImgSrc(cur.value);
@@ -1088,13 +1153,14 @@
   }
 
   function storeAttachment(dataUrl) {
+    if (workspaceIsolated) return "";
     const safe = getSafeImgSrc(dataUrl);
     if (!safe) return '';
     const id = 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
     attMemCache.set(id, safe);
     if ('indexedDB' in global) {
       idbPutAtt(id, safe).then((ok) => {
-        if (!ok) { state.attachments[id] = safe; saveState(); }
+        if (!ok && !workspaceIsolated) { state.attachments[id] = safe; saveState(); }
       });
     } else {
       state.attachments[id] = safe;
@@ -1103,6 +1169,7 @@
   }
 
   function getAttachment(idOrUrl) {
+    if (workspaceIsolated) return "";
     if (!idOrUrl) return '';
     const s = String(idOrUrl);
     if (s.startsWith('data:')) return getSafeImgSrc(s);
@@ -1419,8 +1486,9 @@
     apiListeners.forEach((fn) => { try { fn(ev, detail); } catch {} });
   }
 
-  function getSession() { return readJson(CONFIG.SESSION_KEY, null); }
+  function getSession() { return workspaceIsolated ? null : readJson(CONFIG.SESSION_KEY, null); }
   function setSession(sess) {
+    if (workspaceIsolated) return;
     if (sess) writeJson(CONFIG.SESSION_KEY, sess);
     else removeKey(CONFIG.SESSION_KEY);
     emitApi('session', sess);
@@ -1428,19 +1496,24 @@
   function getToken() { return getSession()?.token || ''; }
 
   async function fetchWithTimeout(url, options) {
+    assertLegacy();
+    const ticket = workspaceEpoch;
     const ctrl = new AbortController();
+    legacyRequests.add(ctrl);
     const timer = setTimeout(() => ctrl.abort(), CONFIG.TIMEOUT_MS);
     emitApi('net_start', { url });
     try {
       const res = await fetch(url, { ...options, signal: ctrl.signal });
+      assertLegacy(ticket);
       if (res && res.status >= 500) emitApi('net_error', { url, status: res.status });
       return res;
     } catch (err) {
-      emitApi('net_error', { url, error: err?.message || 'NETWORK_ERROR' });
+      if (!workspaceIsolated) emitApi('net_error', { url, error: err?.message || 'NETWORK_ERROR' });
       throw err;
     } finally {
       clearTimeout(timer);
-      emitApi('net_end', { url });
+      legacyRequests.delete(ctrl);
+      if (!workspaceIsolated) emitApi('net_end', { url });
     }
   }
 
@@ -1451,6 +1524,8 @@
   }
 
   async function callRpc(fnName, params = {}) {
+    assertLegacy();
+    const ticket=workspaceEpoch;
     // Non-JWT publishable key sent via apikey header (avoids JWT Bearer conflict!)
     const res = await fetchWithTimeout(`${CONFIG.SUPABASE_URL}/rest/v1/rpc/${fnName}`, {
       method: 'POST',
@@ -1458,6 +1533,7 @@
       body: JSON.stringify(params)
     });
     const data = await res.json().catch(() => ({}));
+    assertLegacy(ticket);
     if (res.status === 401 || String(data?.message || data?.error || '').includes('UNAUTHORIZED')) {
       setSession(null);
       removeKey(CONFIG.SNAPSHOT_KEY);
@@ -1469,6 +1545,8 @@
   }
 
   async function callNotify(payload) {
+    assertLegacy();
+    const ticket=workspaceEpoch;
     const token = getToken();
     if (!token) return { success: false, error: 'NO_SESSION' };
     const res = await fetchWithTimeout(`${CONFIG.SUPABASE_URL}/functions/v1/${CONFIG.NOTIFY_FUNCTION}`, {
@@ -1480,10 +1558,12 @@
       },
       body: JSON.stringify({ ...payload, token, lang: state.lang })
     });
-    return await res.json().catch(() => ({ success: false }));
+    const result=await res.json().catch(() => ({success:false})); assertLegacy(ticket); return result;
   }
 
   async function uploadNotifyFile({ file, branchId = '', reportTitle = '', dataTier = 'QTY_ONLY', channelId = '' }) {
+    assertLegacy();
+    const ticket=workspaceEpoch;
     const token = getToken();
     if (!token) return { success: false, error: 'NO_SESSION' };
     const fd = new FormData();
@@ -1499,11 +1579,12 @@
       headers: { apikey: CONFIG.SUPABASE_ANON_KEY, 'x-session-token': token },
       body: fd
     });
-    return await res.json().catch(() => ({ success: false }));
+    const result=await res.json().catch(() => ({success:false})); assertLegacy(ticket); return result;
   }
 
-  function getQueue() { return readJson(CONFIG.QUEUE_KEY, []); }
+  function getQueue() { return workspaceIsolated ? [] : readJson(CONFIG.QUEUE_KEY, []); }
   function saveQueue(list) {
+    assertLegacy();
     writeJson(CONFIG.QUEUE_KEY, list);
     emitApi('queue', {
       total: list.length,
@@ -1514,6 +1595,7 @@
 
   // Strips sensitive secrets (p_token, p_override_pin, p_pin) before saving to localStorage!
   function enqueueJob(rpcName, params, postNotifyAction = null, label = '') {
+    assertLegacy();
     const q = getQueue();
     const safeParams = { ...params };
     delete safeParams.p_token;
@@ -1530,6 +1612,8 @@
   }
 
   async function syncQueue() {
+    if (workspaceIsolated || workspaceSuspended) return {synced:0,remaining:0,quarantined:true};
+    const ticket=workspaceEpoch;
     if (syncing || !navigator.onLine || !getToken()) return { synced: 0, remaining: getQueue().length };
     const queue = getQueue();
     if (!queue.some((j) => j.status === 'pending')) return { synced: 0, remaining: queue.length };
@@ -1545,6 +1629,7 @@
       if (job.status !== 'pending') { nextQueue.push(job); continue; }
       try {
         const res = await callRpc(job.rpcName, { ...job.params, p_token: token });
+        assertLegacy(ticket);
         if (res && res.success) {
           synced++;
           if (job.postNotifyAction && res.document_id) {
@@ -1554,6 +1639,7 @@
           nextQueue.push({ ...job, status: 'failed', retries: (job.retries || 0) + 1, lastError: res?.error || 'SERVER_REJECTED' });
         }
       } catch (err) {
+        if (workspaceIsolated || workspaceSuspended || ticket!==workspaceEpoch) break;
         if (String(err?.message) === 'UNAUTHORIZED') {
           nextQueue.push(job, ...queue.slice(idx + 1));
           break;
@@ -1567,6 +1653,7 @@
     }
 
     syncing = false;
+    if (workspaceIsolated || workspaceSuspended || ticket!==workspaceEpoch) return {synced:0,remaining:queue.length,quarantined:true};
     saveQueue(nextQueue);
     emitApi('sync_done', { synced, remaining: nextQueue.length });
     return { synced, remaining: nextQueue.length };
@@ -1595,8 +1682,11 @@
       return res;
     },
     async logout() {
+      if (workspaceIsolated) return;
+      const ticket=workspaceEpoch;
       const tok = getToken();
       if (tok && navigator.onLine) await callRpc('rpc_logout', { p_token: tok }).catch(() => {});
+      assertLegacy(ticket);
       setSession(null);
       removeKey(CONFIG.SNAPSHOT_KEY);
     },
@@ -1607,14 +1697,18 @@
       return await callRpc('rpc_change_pin', { p_token: getToken(), p_old_pin: oldPin, p_new_pin: newPin });
     },
     async getBootstrap(branchId = null) {
+      assertLegacy();
+      const ticket=workspaceEpoch;
       const sess = getSession();
       try {
         const res = await callRpc('rpc_get_bootstrap', { p_token: getToken(), p_branch_id: branchId });
+        assertLegacy(ticket);
         if (res && res.success) {
           writeJson(CONFIG.SNAPSHOT_KEY, { userId: sess?.user?.id || '', branchId, data: res, ts: Date.now() });
         }
         return res;
       } catch (err) {
+        assertLegacy(ticket);
         if (isNetworkFailure(err)) {
           const cached = readJson(CONFIG.SNAPSHOT_KEY, null);
           if (cached?.data && cached.userId === (sess?.user?.id || '') && cached.branchId === branchId) {
@@ -1922,7 +2016,7 @@
 
   // Cross-tab storage synchronization (Revision-safe: never clobbers active Tally or unsaved edits)
   global.addEventListener('storage', (ev) => {
-    if (ev.key !== CONFIG.STORE_KEY || !ev.newValue || saveDirty) return;
+    if (workspaceIsolated || ev.key !== CONFIG.STORE_KEY || !ev.newValue || saveDirty) return;
     try {
       const incoming = loadState();
       if (Number(incoming._rev || 0) <= Number(state._rev || 0)) return;
@@ -2000,7 +2094,8 @@
   global.Kora = {
     CONFIG, PRESETS, AM_VOICE_WORDS, I18N, SVG_PATHS,
     get state() { return state; },
-    set state(v) { state = v; invalidateCaches(); },
+    set state(v) { if (!workspaceIsolated) { state = v; invalidateCaches(); } },
+    beginWorkspaceIsolation, isWorkspaceIsolated, getWorkspaceEpoch, suspendLegacyForModernGate, resumeLegacyGate,
     createDefaultState, loadState, saveState, flushSaveState, invalidateCaches, mapCloudBootstrapToState, recordRuntimeError,
     ico, t, L, formatError, esc, escJs, sameId, uuid, isUuid, getBranchIdByName, getBankIdByName, getCloudOrgId,
     round2, round4, fmtNum, fmtMoney, fmtDateDisplay,

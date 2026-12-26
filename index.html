@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="am" id="docRoot" data-theme="dark">
 <head>
+  <meta name="referrer" content="no-referrer">
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>ኮራ ስቶክ · Kora Stock</title>
@@ -506,6 +507,7 @@
       .viewport { overflow: visible !important; padding: 0 !important; }
     }
   </style>
+  <link rel="stylesheet" href="./kora-auth.css">
 </head>
 <body>
 
@@ -651,7 +653,9 @@
   <div id="pdfStage"></div>
 
   <!-- Clean Unified Modules (Strict Load Order) -->
+  <link rel="stylesheet" href="./kora-workspace.css">
   <script src="./kora-core.js"></script>
+  <script src="./kora-workspace.js"></script>
   <script src="./kora-events.js"></script>
   <script src="./kora-grid.js"></script>
   <script src="./kora-trade.js"></script>
@@ -670,6 +674,9 @@
   <script src="./kora-message-templates.js"></script>
   <script src="./kora-comm-hub.js"></script>
   <script src="./kora-intelligence.js"></script>
+  <script src="./kora-auth-config.js"></script>
+  <script src="./vendor/supabase.min.js"></script>
+  <script src="./kora-auth.js"></script>
 
   <script>
   (function () {
@@ -740,6 +747,7 @@
     }
 
     function toast(msg, kind = '', undoCb = null) {
+      if (K.isWorkspaceIsolated()) return;
       document.querySelectorAll('.toast').forEach((e) => e.remove());
       const el = document.createElement('div');
       el.className = 'toast' + (kind ? ' ' + kind : '');
@@ -763,6 +771,7 @@
     }
 
     async function withBusy(btn, fn) {
+      if (K.isWorkspaceIsolated()) return;
       if (isBusy) return;
       isBusy = true;
       const prev = btn ? btn.innerHTML : '';
@@ -778,6 +787,7 @@
     // Modals, Picker, Stacked PIN Verification & Signature Pad
     // -------------------------------------------------------------------------
     function openModal(title, bodyHtml, footHtml = '') {
+      if (K.isWorkspaceIsolated()) return;
       if (!document.getElementById('mainModal')?.classList.contains('open')) {
         lastFocusedEl = document.activeElement;
       }
@@ -804,6 +814,7 @@
     }
 
     function openPicker(onSelect) {
+      if (K.isWorkspaceIsolated()) return;
       pickerCb = onSelect;
       document.getElementById('pickerTitle').textContent = K.t('pickItemTitle');
       const inp = document.getElementById('pickerSearch');
@@ -840,6 +851,7 @@
 
     // Stacked PIN verification modal (leaves mainModal untouched!)
     function verifyPin(requireOwner, onPass) {
+      if (K.isWorkspaceIsolated()) return;
       pinRequireOwner = Boolean(requireOwner);
       pinCb = onPass;
       document.getElementById('pinModalTitle').textContent = K.t('verifyTitle');
@@ -860,6 +872,7 @@
     }
 
     async function confirmPinModal() {
+      if (K.isWorkspaceIsolated()) return;
       const pin = (document.getElementById('pinModalInp')?.value || '').trim();
       const err = document.getElementById('pinModalErr');
       const PIN_LOCK_KEY = 'korastock_pin_modal_lock_v37';
@@ -966,6 +979,7 @@
     }
 
     async function doLogin() {
+      if (K.isWorkspaceIsolated()) return;
       const pin = (document.getElementById('inpGatePin')?.value || '').trim();
       const errEl = document.getElementById('gateErr');
       errEl.classList.remove('show');
@@ -1046,6 +1060,7 @@
     }
 
     function enterApp() {
+      if (K.isWorkspaceIsolated()) return;
       document.getElementById('loginGate').style.display = 'none';
       document.getElementById('appShell').style.display = 'flex';
       document.getElementById('inpGatePin').value = '';
@@ -1063,6 +1078,7 @@
     }
 
     async function doLogout() {
+      if (K.isWorkspaceIsolated()) return;
       K.vib(20);
       closeDrawer();
       closeModal();
@@ -1085,6 +1101,7 @@
     // Shell Renderers (Topbar, Drawer, Bottom Nav, Sub-Tabs, Main View)
     // -------------------------------------------------------------------------
     function renderAll() {
+      if (K.isWorkspaceIsolated()) return;
       applyTheme();
       document.getElementById('docRoot').lang = K.state.lang;
       document.title = K.getOrgName();
@@ -1408,6 +1425,7 @@
 
     let lastRenderedRoute = '';
     function renderView() {
+      if (K.isWorkspaceIsolated()) return;
       syncShellFocusMode();
       const root = document.getElementById('viewRoot');
       const main = K.state.activeMainTab;
@@ -1566,7 +1584,20 @@
     });
 
     // Expose unified UI controller
+    function lockForWorkspace() {
+      if(searchDebounceTimer)clearTimeout(searchDebounceTimer);
+      searchDebounceTimer=null;pickerCb=null;pinCb=null;lastScrollByTab={};lastFocusedEl=null;
+      for(const fn of [closeDrawer,closeModal,closePicker,closePinModal,
+        ()=>window.KoraGrid?.close(),()=>window.KoraTrade?.clearDrafts(),
+        ()=>window.KoraOps?.clearDrafts(),()=>window.KoraAdmin?.clearDrafts?.()]) {
+        try{fn();}catch{}
+      }
+      for(const id of ['mainModal','pickerModal','pinModal','drawer','drawerBg'])document.getElementById(id)?.classList.remove('open');
+      document.getElementById('appShell').style.display='none';
+      for(const id of ['inpGatePin','pinModalInp']) {const el=document.getElementById(id);if(el)el.value='';}
+    }
     K.ui = {
+      lockForWorkspace, applyTheme, renderGate,
       toast, withBusy, printHtml, openModal, closeModal, openPicker, closePicker, renderPickerList, selectPicker,
       verifyPin, closePinModal, confirmPinModal, initSigPad, clearSig, readSig,
       renderAll, renderView, renderBottomNav, renderSubTabs, openDrawer, closeDrawer, switchMainTab, switchSubTab, openSetup, openTallyFromWarehouse, exitTallyFocus, ensureBackGuard,
@@ -1685,9 +1716,32 @@
       if (ev === 'unauthorized' && K.state.loggedIn) doLogout();
     });
 
-    // Boot Application
+    // Boot Application: default-off modern review, preserving the legacy sign-in.
     applyTheme();
-    if (K.state.loggedIn) enterApp();
+    if (window.KORA_MULTI_TENANT_REVIEW?.enabled === true) {
+      K.suspendLegacyForModernGate();
+      const modernBootError = () => {
+        document.getElementById('appShell').style.display='none';
+        document.getElementById('loginGate').style.display='flex';
+        // Never restore a stale logged-in shell automatically. Only the explicit
+        // legacy PIN gate can be reopened before isolation becomes permanent.
+        if (window.KoraWorkspace?.allowLegacyLogin() === true) {
+          document.getElementById('loginGate').classList.remove('ksa-modern');
+          const old=document.querySelector('#loginGate .gate-card');
+          if(old)old.style.display='';
+          document.querySelector('#loginGate .ksa-card')?.remove();
+          renderGate();
+        }
+        toast(K.L('ዘመናዊው መግቢያ አልተዘጋጀም።','Modern sign-in is unavailable.'),'err');
+      };
+      try {
+        window.KoraAuth.configure({
+          enabled:true,providers:window.KORA_MULTI_TENANT_REVIEW.providers,
+          redirectTo:location.origin+location.pathname
+        });
+        window.KoraAuth.boot().catch(modernBootError);
+      } catch { modernBootError(); }
+    } else if (K.state.loggedIn) enterApp();
     else renderGate();
 
     // Register Service Worker with Update Prompt
