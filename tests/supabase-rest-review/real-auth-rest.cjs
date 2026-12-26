@@ -50,12 +50,26 @@ function sanitizedFixture(){
  return 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;\n'+sql;
 }
 async function main(){
- // Real Auth users exist before migration, so profile backfill is exercised.
+ // Real production owner-drift guard explicitly requires *empty* pre-migration
+ // native Auth and workspace tables. Exercise the refusal first, without weakening it.
  psql("DO $$ BEGIN IF EXISTS(SELECT 1 FROM auth.users) THEN RAISE EXCEPTION 'Expected empty disposable Auth database'; END IF; END $$;");
- const A=await identity('alpha'),B=await identity('beta'),C=await identity('gamma');
- pass('GoTrue confirmed users, genuine session IDs and signed JWTs');
  psql(sanitizedFixture());psql(fs.readFileSync(driftPath,'utf8'));
- const migration=fs.readFileSync(migrationPath,'utf8');psql(migration);psql(migration);
+ const migration=fs.readFileSync(migrationPath,'utf8');
+ const preflightIdentity=await identity('preflight-blocked');
+ assert.throws(()=>psql(migration),/COMPAT_NATIVE_DATA_REQUIRES_MANUAL_RECONCILIATION/);
+ psql("DO $$ BEGIN IF to_regnamespace('workspace_legacy_quarantine') IS NOT NULL OR to_regnamespace('workspace_private') IS NOT NULL OR NOT EXISTS(SELECT 1 FROM auth.users WHERE id="+q(preflightIdentity.id)+") OR NOT EXISTS(SELECT 1 FROM public.profiles WHERE id="+q(preflightIdentity.id)+") OR (SELECT current_qty FROM public.stock_balances)<>11 THEN RAISE EXCEPTION 'Preflight did not roll back/retain native and legacy rows'; END IF; END $$;");
+ // This is only the disposable account created seconds ago in the loopback stack;
+ // use the actual Auth Admin API to remove it and exercise FK/session cleanup.
+ await call('/auth/v1/admin/users/'+uuid(preflightIdentity.id),{method:'DELETE',key:admin,token:admin.split('.').length===3?admin:undefined});
+ psql("DO $$ BEGIN IF EXISTS(SELECT 1 FROM auth.users) OR EXISTS(SELECT 1 FROM auth.sessions) OR EXISTS(SELECT 1 FROM public.profiles) OR EXISTS(SELECT 1 FROM public.organization_members) OR EXISTS(SELECT 1 FROM public.organization_invites) THEN RAISE EXCEPTION 'Disposable owner native tables not empty'; END IF; END $$;");
+ pass('Real preflight refuses nonempty native Auth; transaction rollback preserves both native and legacy rows');
+ // Compatibility is now eligible, exactly as documented. Native accounts are
+ // created with the replacement Auth trigger; rerunning the exact SQL must preserve them.
+ psql(migration);
+ const A=await identity('alpha'),B=await identity('beta'),C=await identity('gamma');
+ psql("DO $$ BEGIN IF (SELECT count(*) FROM public.profiles)<>3 OR EXISTS(SELECT 1 FROM public.profiles WHERE account_mode<>'unselected') THEN RAISE EXCEPTION 'Actual GoTrue profile trigger failed'; END IF; END $$;");
+ pass('GoTrue confirmed users, genuine session IDs and signed JWTs; replacement profile trigger');
+ psql(migration);
  psql("DO $$ BEGIN IF (SELECT count(*) FROM public.organizations)<>1 OR (SELECT count(*) FROM public.staff_users)<>1 OR (SELECT count(*) FROM public.user_sessions)<>1 OR (SELECT count(*) FROM public.profiles)<>3 OR (SELECT count(*) FROM public.organization_members)<>0 OR (SELECT current_qty FROM public.stock_balances)<>11 OR (SELECT enabled FROM workspace_private.activation WHERE singleton) IS DISTINCT FROM false THEN RAISE EXCEPTION 'Legacy preservation/backfill or default-off activation failed'; END IF; END $$; NOTIFY pgrst, 'reload schema';");
  let schemaReady=false;
  for(let i=0;i<20&&!schemaReady;i++){try{const r=await rpc('rpc_list_my_workspaces',{},A.token,false);schemaReady=r?.code==='42501';}catch{}if(!schemaReady)await new Promise(r=>setTimeout(r,500));}
