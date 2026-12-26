@@ -1,12 +1,12 @@
 const {chromium}=require('playwright'), fs=require('fs'), path=require('path'), assert=require('assert/strict');
-const ROOT=path.resolve(__dirname,'..'), ORIGIN='https://commerce-qa.invalid', PROJECT='https://synthetic.supabase.co';
+const ROOT=path.resolve(__dirname,'..'), ORIGIN=process.env.KORASTOCK_PUBLIC_ORIGIN||'https://commerce-qa.invalid', PROJECT='https://synthetic.supabase.co';
 const U='11111111-1111-4111-8111-111111111111', A='22222222-2222-4222-8222-222222222222', B='33333333-3333-4333-8333-333333333333', SA='44444444-4444-4444-8444-444444444444', SB='55555555-5555-4555-8555-555555555555', BA='66666666-6666-4666-8666-666666666666', BB='77777777-7777-4777-8777-777777777777', IA='88888888-8888-4888-8888-888888888888';
 const organizations=[{id:A,name:'Synthetic Organization A',role:'owner',status:'active',currency:'ETB',branch_access:[BA]}, {id:B,name:'Synthetic Organization B',role:'owner',status:'active',currency:'ETB',branch_access:[BB]}];
 const user={id:U,aud:'authenticated',role:'authenticated',user_metadata:{full_name:'Synthetic User'},app_metadata:{provider:'email'},email:'review@example.test',created_at:'2026-01-01T00:00:00Z'};
 const token=[Buffer.from(JSON.stringify({typ:'JWT',alg:'HS256'})).toString('base64url'),Buffer.from(JSON.stringify({sub:U,role:'authenticated',aud:'authenticated',iat:Math.floor(Date.now()/1000),exp:Math.floor(Date.now()/1000)+3600})).toString('base64url'),'c3ludGhldGlj'].join('.');
 const responseSession={access_token:token,token_type:'bearer',expires_in:3600,expires_at:Math.floor(Date.now()/1000)+3600,refresh_token:'SYNTHETIC_REFRESH_DO_NOT_PERSIST',user};
 (async()=>{const b=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||chromium.executablePath(),headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});try{
- for(const PREFIX of ['/kora-stock/','/Kora-Stock-master/']) for(const modern of [false,true]){
+ for(const PREFIX of (ORIGIN==='https://master.korastock.et'?['/']:['/kora-stock/','/Kora-Stock-master/'])) for(const modern of [false,true]){
  const ctx=await b.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:'block'});const hits=[],errors=[],blocks=[];let active=null;
  const cors={'access-control-allow-origin':ORIGIN,'access-control-allow-methods':'GET, POST, OPTIONS','access-control-allow-headers':'authorization, apikey, content-type, x-client-info, x-supabase-api-version, prefer, accept-profile, content-profile','vary':'Origin'};
  const json=(r,data)=>r.fulfill({status:200,headers:{...cors,'content-type':'application/json'},body:JSON.stringify(data)});
