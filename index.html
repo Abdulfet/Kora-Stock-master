@@ -1205,10 +1205,32 @@
       bell.setAttribute('title', bLbl);
     }
 
+    function queueBlockedMessage(reason) {
+      const messages = {
+        QUEUE_REPLAY_BUSY: ['ሌላ መስኮት ቆጠራ/ማመሳሰያ ላይ ነው። አንድ KoraStock መስኮት ብቻ ይጠቀሙ።','Another KoraStock window is syncing. Use one window only.'],
+        QUEUE_LOCK_UNAVAILABLE: ['ደህንነቱ የተጠበቀ ማመሳሰል አልተቻለም። ዘመናዊ Chrome ይጠቀሙ።','Safe sync locking is unavailable. Use an updated supported browser.'],
+        QUEUE_RECOVERY_REQUIRED: ['የተቀመጠ ሥራ አልተነበበም። ዳታውን አያጥፉ።','Saved queue cannot be read. Keep the original data and request recovery.'],
+        QUEUE_UNVERIFIED: ['የቀድሞ ሥራ ማረጋገጥ ያስፈልጋል። ሰነዱን አይድገሙ።','Older queued work needs reconciliation. Do not re-enter the document.'],
+        SESSION_CHANGED: ['መለያው ተቀይሯል። የቀረውን ሥራ ያረጋግጡ።','The session changed. Reconcile the remaining work before retrying.'],
+        QUEUE_CHANGED: ['የተቀመጠው ሥራ ተቀይሯል። ያረጋግጡ።','Queued work changed. Reconcile before retrying.'],
+        QUEUE_STORAGE_UNAVAILABLE: ['ሥራውን ማስቀመጥ አልተቻለም። ዳታ አያጥፉ።','Queue storage is unavailable. Do not clear data.']
+      };
+      const p=messages[reason]||messages.QUEUE_RECOVERY_REQUIRED;
+      return K.L(p[0],p[1]);
+    }
+
     function updateSyncPill() {
       const q = K.api.getQueue();
       const el = document.getElementById('syncPill');
       if (!el) return;
+      if (!K.api.getQueueHealth().ok) {
+        el.style.display='inline-flex';
+        el.style.borderColor='rgba(244,63,94,0.55)';
+        el.style.background='var(--pill-rose-bg)';
+        el.style.color='var(--rose-ink)';
+        el.innerHTML=`${K.ico('cloud','ic-xs')}<span>${K.esc(K.L('መረጃ ማገገም','Queue recovery'))}</span>`;
+        return;
+      }
       if (q.length) {
         const failed = q.filter((j) => j.status === 'failed').length;
         el.style.display = 'inline-flex';
@@ -1222,6 +1244,11 @@
     }
 
     function openSyncQueueModal() {
+      if (!K.api.getQueueHealth().ok) {
+        openModal(K.L('የተቀመጠ ሥራ','Saved queue'), `<div class="sub-card">${K.esc(queueBlockedMessage('QUEUE_RECOVERY_REQUIRED'))}</div>`,
+          `<button type="button" class="btn muted" onclick="Kora.ui.closeModal()">${K.esc(K.t('close'))}</button>`);
+        return;
+      }
       const q = K.api.getQueue();
       const failed = q.filter((j) => j.status === 'failed').length;
       const body = q.length ? `
@@ -1685,19 +1712,22 @@
       openSyncQueueModal,
       async syncNow(fromModal = false) {
         const res = await K.api.syncQueue();
-        if (res.synced > 0) toast(K.t('syncedOk'), 'ok');
+        if (res.blocked) toast(queueBlockedMessage(res.blocked), 'warn');
+        else if (res.synced > 0) toast(K.t('syncedOk'), 'ok');
         else if (!navigator.onLine) toast(K.t('offlineQueued'), 'warn');
         updateSyncPill();
         if (fromModal) openSyncQueueModal();
       },
       async retryFailedSync() {
         const res = await K.api.retryFailedJobs();
-        if (res.synced > 0) toast(K.t('syncedOk'), 'ok');
+        if (res.blocked) toast(queueBlockedMessage(res.blocked),'warn');
+        else if (res.synced > 0) toast(K.t('syncedOk'), 'ok');
         updateSyncPill();
         openSyncQueueModal();
       },
       discardSyncJob(id) {
-        K.api.discardJob(id);
+        try { K.api.discardJob(id); }
+        catch(e) { toast(queueBlockedMessage(e?.message),'warn'); }
         updateSyncPill();
         openSyncQueueModal();
       },
@@ -1737,7 +1767,7 @@
       try {
         window.KoraAuth.configure({
           enabled:true,providers:window.KORA_MULTI_TENANT_REVIEW.providers,
-          redirectTo:location.origin+location.pathname
+          redirectTo:K.getPublicBaseUrl()+'index.html'
         });
         window.KoraAuth.boot().catch(modernBootError);
       } catch { modernBootError(); }

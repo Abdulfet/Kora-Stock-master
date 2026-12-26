@@ -21,6 +21,41 @@
     PRIVACY_KEY: 'korastock_privacy_v32'
   };
 
+  // A path-only repository rename must not change any persistent data keys.
+  // Canonical public links use the current app directory, never the live URL's
+  // query string or fragment (which can hold authentication material).
+  function getPublicBaseUrl() {
+    const origin = String(global.location?.origin || '');
+    if (!/^https?:\/\/[^/]+$/i.test(origin)) return '';
+    let path = String(global.location?.pathname || '/');
+    if (!path.startsWith('/') || path.startsWith('//')) return '';
+    if (path === '/kora-stock' || path === '/Kora-Stock-master') path += '/';
+    if (!path.endsWith('/')) path = path.slice(0, path.lastIndexOf('/') + 1);
+    return origin + path;
+  }
+  function buildPublicReferralUrl(ref, item = '') {
+    const base = getPublicBaseUrl();
+    if (!base || !/^[A-Za-z0-9_-]{1,100}$/.test(String(ref || ''))) return base;
+    const listing = /^[A-Za-z0-9_-]{1,120}$/.test(String(item || '')) ? String(item) : '';
+    return base + '?ref=' + encodeURIComponent(String(ref)) + (listing ? '&item=' + encodeURIComponent(listing) : '');
+  }
+  function safePublicShareUrl(value) {
+    const base = getPublicBaseUrl();
+    if (!value || !base || typeof URL !== 'function') return base;
+    try {
+      const u = new URL(String(value), base);
+      if (u.protocol !== 'https:' || u.username || u.password) return base;
+      if (u.origin === global.location.origin && /^\/(?:kora-stock|Kora-Stock-master)(?:\/|$)/.test(u.pathname)) {
+        return buildPublicReferralUrl(u.searchParams.get('ref'), u.searchParams.get('item'));
+      }
+      // Explicit document verification links can be on another HTTPS site.
+      // Never pass known credential-bearing query keys or URL fragments.
+      for (const key of [...u.searchParams.keys()]) if (/^(access_token|refresh_token|provider_token|provider_refresh_token|id_token|session_token|auth_token|jwt|sb_flow_id|code_verifier|password|apikey|api_key)$/i.test(key)) u.searchParams.delete(key);
+      u.hash = '';
+      return u.href;
+    } catch { return base; }
+  }
+
   const PRESETS = [1, 2, 3, 5, 10, 15, 20];
   const AM_VOICE_WORDS = [
     'ዜሮ', 'አንድ', 'ሁለት', 'ሶስት', 'አራት', 'አምስት', 'ስድስት', 'ሰባት', 'ስምንት', 'ዘጠኝ',
@@ -1582,10 +1617,38 @@
     const result=await res.json().catch(() => ({success:false})); assertLegacy(ticket); return result;
   }
 
-  function getQueue() { return workspaceIsolated ? [] : readJson(CONFIG.QUEUE_KEY, []); }
+  // The legacy array key stays unchanged across both Pages paths. A broken
+  // queue must never be mistaken for an empty queue and overwritten.
+  const LEGACY_REPLAY_LOCK = 'korastock-legacy-queue-v32-replay';
+  function inspectQueue() {
+    if (workspaceIsolated) return { ok:true, rows:[] };
+    try {
+      const raw = localStorage.getItem(CONFIG.QUEUE_KEY);
+      const rows = raw === null ? [] : JSON.parse(raw);
+      if (!Array.isArray(rows)) throw new Error();
+      const ids = new Set();
+      for (const row of rows) {
+        if (!row || typeof row.id !== 'string' || !row.id || ids.has(row.id) ||
+            typeof row.rpcName !== 'string' || !row.rpcName || !row.params ||
+            typeof row.params !== 'object' || Array.isArray(row.params) ||
+            !['pending','failed'].includes(row.status)) throw new Error();
+        ids.add(row.id);
+      }
+      return { ok:true, rows };
+    } catch { return { ok:false, rows:[], error:'QUEUE_RECOVERY_REQUIRED' }; }
+  }
+  function getQueue() { return inspectQueue().rows; }
+  function getQueueHealth() {
+    const q=inspectQueue();
+    return { ok:q.ok, total:q.rows.length, error:q.error||null };
+  }
+  function requireQueue() {
+    const q=inspectQueue(); if (!q.ok) throw new Error(q.error); return q.rows;
+  }
   function saveQueue(list) {
     assertLegacy();
-    writeJson(CONFIG.QUEUE_KEY, list);
+    requireQueue();
+    if (!writeJson(CONFIG.QUEUE_KEY, list)) throw new Error('QUEUE_STORAGE_UNAVAILABLE');
     emitApi('queue', {
       total: list.length,
       pending: list.filter((j) => j.status === 'pending').length,
@@ -1593,10 +1656,11 @@
     });
   }
 
-  // Strips sensitive secrets (p_token, p_override_pin, p_pin) before saving to localStorage!
+  // Existing synchronous enqueuing API remains compatible. Do not invent
+  // idempotency keys for old, possibly already-posted records.
   function enqueueJob(rpcName, params, postNotifyAction = null, label = '') {
     assertLegacy();
-    const q = getQueue();
+    const q = requireQueue();
     const safeParams = { ...params };
     delete safeParams.p_token;
     delete safeParams.p_override_pin;
@@ -1611,63 +1675,103 @@
     return job;
   }
 
-  async function syncQueue() {
-    if (workspaceIsolated || workspaceSuspended) return {synced:0,remaining:0,quarantined:true};
-    const ticket=workspaceEpoch;
-    if (syncing || !navigator.onLine || !getToken()) return { synced: 0, remaining: getQueue().length };
-    const queue = getQueue();
-    if (!queue.some((j) => j.status === 'pending')) return { synced: 0, remaining: queue.length };
-
-    syncing = true;
-    emitApi('sync_start', null);
-    let synced = 0;
-    const nextQueue = [];
-    const token = getToken();
-
-    for (let idx = 0; idx < queue.length; idx++) {
-      const job = queue[idx];
-      if (job.status !== 'pending') { nextQueue.push(job); continue; }
-      try {
-        const res = await callRpc(job.rpcName, { ...job.params, p_token: token });
-        assertLegacy(ticket);
-        if (res && res.success) {
-          synced++;
-          if (job.postNotifyAction && res.document_id) {
-            callNotify({ action: job.postNotifyAction, document_id: res.document_id }).catch(() => {});
-          }
-        } else {
-          nextQueue.push({ ...job, status: 'failed', retries: (job.retries || 0) + 1, lastError: res?.error || 'SERVER_REJECTED' });
-        }
-      } catch (err) {
-        if (workspaceIsolated || workspaceSuspended || ticket!==workspaceEpoch) break;
-        if (String(err?.message) === 'UNAUTHORIZED') {
-          nextQueue.push(job, ...queue.slice(idx + 1));
-          break;
-        }
-        if (isNetworkFailure(err)) {
-          nextQueue.push(job, ...queue.slice(idx + 1));
-          break;
-        }
-        nextQueue.push({ ...job, status: 'failed', retries: (job.retries || 0) + 1, lastError: String(err?.message || 'ERROR') });
-      }
-    }
-
-    syncing = false;
-    if (workspaceIsolated || workspaceSuspended || ticket!==workspaceEpoch) return {synced:0,remaining:queue.length,quarantined:true};
-    saveQueue(nextQueue);
-    emitApi('sync_done', { synced, remaining: nextQueue.length });
-    return { synced, remaining: nextQueue.length };
+  function blockedQueue(blocked, synced=0) {
+    return { synced, remaining:inspectQueue().rows.length, blocked };
   }
+  function sameQueuedJob(a,b) {
+    return !!a && !!b && a.id===b.id && a.rpcName===b.rpcName &&
+      JSON.stringify(a.params)===JSON.stringify(b.params) && a.status==='pending';
+  }
+  function hasReplayKey(job) {
+    const k=job?.params?.p_idempotency_key;
+    return typeof k==='string' && k.trim().length>0 && k.length<=256;
+  }
+  async function syncQueueLocked(retryFailed=false) {
+    if (workspaceIsolated || workspaceSuspended) return {synced:0,remaining:0,quarantined:true};
+    const ticket=workspaceEpoch, token=getToken();
+    if (syncing || !navigator.onLine || !token) return {synced:0,remaining:getQueue().length};
+    let queue;
+    try {
+      queue=requireQueue();
+      if (retryFailed) {
+        if (queue.some(j=>j.status==='failed'&&!hasReplayKey(j))) return blockedQueue('QUEUE_UNVERIFIED');
+        saveQueue(queue.map(j=>j.status==='failed'?{...j,status:'pending',lastError:''}:j));
+        queue=requireQueue();
+      }
+    } catch(e) { return blockedQueue(String(e.message||'QUEUE_RECOVERY_REQUIRED')); }
+    if (queue.some(j=>j.status==='pending'&&!hasReplayKey(j))) return blockedQueue('QUEUE_UNVERIFIED');
+    if (!queue.some(j=>j.status==='pending')) return {synced:0,remaining:queue.length};
+    syncing=true;
+    emitApi('sync_start',null);
+    let synced=0;
+    try {
+      // Snapshot only determines which jobs are attempted. After every response,
+      // update that one still-matching record in a fresh queue. Jobs appended
+      // while awaiting the server are not lost by replacing an old snapshot.
+      for (const job of queue) {
+        if (job.status!=='pending') continue;
+        if (workspaceIsolated || workspaceSuspended || ticket!==workspaceEpoch || getToken()!==token)
+          return blockedQueue('SESSION_CHANGED',synced);
+        const current=requireQueue().find(j=>j.id===job.id);
+        if (!current) continue;
+        if (!sameQueuedJob(current,job)) return blockedQueue('QUEUE_CHANGED',synced);
+        let result, outcome;
+        try {
+          result=await callRpc(job.rpcName,{...job.params,p_token:token});
+          if (workspaceIsolated || workspaceSuspended || ticket!==workspaceEpoch || getToken()!==token)
+            return blockedQueue('SESSION_CHANGED',synced);
+          if (result?.success) outcome=null;
+          else outcome={...current,status:'failed',retries:(current.retries||0)+1,lastError:result?.error||'SERVER_REJECTED'};
+        } catch(err) {
+          if (workspaceIsolated || workspaceSuspended || ticket!==workspaceEpoch || getToken()!==token)
+            return blockedQueue('SESSION_CHANGED',synced);
+          if (String(err?.message)==='UNAUTHORIZED' || isNetworkFailure(err))
+            return {synced,remaining:requireQueue().length};
+          outcome={...current,status:'failed',retries:(current.retries||0)+1,lastError:String(err?.message||'ERROR')};
+        }
+        const latest=requireQueue();
+        const row=latest.find(j=>j.id===job.id);
+        if (!sameQueuedJob(row,job)) return blockedQueue('QUEUE_CHANGED',synced);
+        saveQueue(outcome?latest.map(j=>j.id===job.id?outcome:j):latest.filter(j=>j.id!==job.id));
+        if (outcome===null) {
+          synced++;
+          if (job.postNotifyAction && result?.document_id) callNotify({action:job.postNotifyAction,document_id:result.document_id}).catch(()=>{});
+        }
+      }
+      return {synced,remaining:requireQueue().length};
+    } catch(e) {
+      // A failed durable save leaves the original record and stable replay key.
+      // Do not continue sending other records after uncertain persistence.
+      return blockedQueue(String(e?.message||'QUEUE_RECOVERY_REQUIRED'),synced);
+    } finally {
+      syncing=false;
+      emitApi('sync_done',{synced,remaining:inspectQueue().rows.length});
+    }
+  }
+
+  async function withReplayLock(retryFailed=false) {
+    if (workspaceIsolated || workspaceSuspended) return {synced:0,remaining:0,quarantined:true};
+    const q=inspectQueue();
+    if (!q.ok) return blockedQueue(q.error);
+    if (!q.rows.length) return {synced:0,remaining:0};
+    if (!navigator.onLine || !getToken()) return {synced:0,remaining:q.rows.length};
+    if (syncing) return blockedQueue('QUEUE_REPLAY_BUSY');
+    // One lock name across both repository paths in the same origin.
+    // No unsafe fallback on clients without Web Locks.
+    if (typeof navigator.locks?.request!=='function') return blockedQueue('QUEUE_LOCK_UNAVAILABLE');
+    try {
+      return await navigator.locks.request(LEGACY_REPLAY_LOCK,{mode:'exclusive',ifAvailable:true},lock=>
+        lock?syncQueueLocked(retryFailed):blockedQueue('QUEUE_REPLAY_BUSY'));
+    } catch { return blockedQueue('QUEUE_LOCK_UNAVAILABLE'); }
+  }
+  function syncQueue() { return withReplayLock(false); }
 
   const api = {
     CONFIG,
     on(fn) { apiListeners.push(fn); return () => { apiListeners = apiListeners.filter((x) => x !== fn); }; },
-    getSession, setSession, getToken, getQueue,
-    discardJob(id) { saveQueue(getQueue().filter((j) => j.id !== id)); },
-    retryFailedJobs() {
-      saveQueue(getQueue().map((j) => (j.status === 'failed' ? { ...j, status: 'pending', lastError: '' } : j)));
-      return syncQueue();
-    },
+    getSession, setSession, getToken, getQueue, getQueueHealth,
+    discardJob(id) { if(syncing) throw new Error('QUEUE_REPLAY_BUSY'); saveQueue(requireQueue().filter((j) => j.id !== id)); },
+    retryFailedJobs() { return withReplayLock(true); },
     syncQueue, callRpc, callNotify, uploadNotifyFile, enqueueJob,
     enqueueCloudOp(rpcName, params, postNotifyAction = null, label = '') {
       if (!getToken()) return null; // Pure local mode: never queue cloud jobs
@@ -2092,7 +2196,7 @@
 
   // Expose unified Kora namespace
   global.Kora = {
-    CONFIG, PRESETS, AM_VOICE_WORDS, I18N, SVG_PATHS,
+    CONFIG, PRESETS, AM_VOICE_WORDS, I18N, SVG_PATHS, getPublicBaseUrl, buildPublicReferralUrl, safePublicShareUrl,
     get state() { return state; },
     set state(v) { if (!workspaceIsolated) { state = v; invalidateCaches(); } },
     beginWorkspaceIsolation, isWorkspaceIsolated, getWorkspaceEpoch, suspendLegacyForModernGate, resumeLegacyGate,

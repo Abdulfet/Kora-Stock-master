@@ -20,7 +20,7 @@ jobs:
             node --check "$f"
           done
       - name: Run KoraStock v51 Unit & Contract Tests
-        run: node --test tests/korastock.v51.test.mjs tests/kora-auth.test.mjs tests/workspace.test.cjs tests/core-isolation.test.cjs tests/auth-entry.test.cjs
+        run: node --test tests/korastock.v51.test.mjs tests/kora-auth.test.mjs tests/workspace.test.cjs tests/core-isolation.test.cjs tests/auth-entry.test.cjs tests/rename-readiness.test.cjs
       - name: Install isolated browser test dependencies
         run: |
           npm install --no-save --ignore-scripts playwright@1.62.1
@@ -29,3 +29,4 @@ jobs:
         run: |
           node tests/kora-auth-browser.test.cjs
           node tests/commerce-integrated.cjs
+          node tests/rename-path-browser.cjs

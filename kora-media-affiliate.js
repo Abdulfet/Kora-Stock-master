@@ -252,8 +252,9 @@
       const qs = searchStr !== null ? String(searchStr) : String(global.location?.search || '');
       const sp = new URLSearchParams(qs);
       const ref = (sp.get('ref') || '').trim().toUpperCase();
-      if (!ref) return getActiveReferral();
-      const item = (sp.get('item') || '').trim();
+      if (!/^[A-Z0-9_-]{1,100}$/.test(ref)) return getActiveReferral();
+      const rawItem = (sp.get('item') || '').trim();
+      const item = /^[A-Za-z0-9_-]{1,120}$/.test(rawItem) ? rawItem : '';
       const payload = { refCode: ref, listingId: item || null, capturedAt: Date.now(), expiresAt: Date.now() + REF_TTL_MS };
       K.writeJson(REF_STORAGE_KEY, payload);
 
@@ -298,9 +299,7 @@
   }
 
   function buildShareUrl(refCode, listingId = '') {
-    const origin = global.location?.origin && global.location.origin !== 'null' ? global.location.origin : 'https://abdulfet.github.io';
-    const path = global.location?.pathname || '/kora-stock/';
-    return `${origin}${path}?ref=${encodeURIComponent(refCode)}${listingId ? `&item=${encodeURIComponent(listingId)}` : ''}`;
+    return K.buildPublicReferralUrl(refCode, listingId);
   }
 
   function getOrCreateLocalShareLink(listingId) {
@@ -590,6 +589,7 @@
     const all = K.commerce?.getAllMarketplaceListings?.('all') || [];
     const lst = all.find((x) => K.sameId(x.id, listingId));
     if (!lst) return;
+    shareUrl = K.safePublicShareUrl(shareUrl);
     const caption = buildShareCaption(lst, shareUrl);
     const coverSrc = getListingGallery(lst)[0]?.src || '';
 
@@ -612,7 +612,7 @@
 
   async function copyShareLink(shareUrl) {
     try {
-      if (navigator?.clipboard?.writeText) await navigator.clipboard.writeText(shareUrl);
+      if (navigator?.clipboard?.writeText) await navigator.clipboard.writeText(K.safePublicShareUrl(shareUrl));
     } catch {}
     K.ui?.toast?.(K.L('የኮሚሽን ሊንክ ተቀድቷል ✓', 'Referral link copied ✓'), 'ok');
   }
