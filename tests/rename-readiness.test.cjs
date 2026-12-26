@@ -2,9 +2,9 @@
 const test=require('node:test'),a=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const base=path.resolve(__dirname,'..'),src=fs.readFileSync(path.join(base,'kora-core.js'),'utf8');
 const mkLocks=()=>{let held=false;const names=[];return {names,async request(name,options,fn){names.push(name);a.equal(options.mode,'exclusive');a.equal(options.ifAvailable,true);if(held)return fn(null);held=true;try{return await fn({name});}finally{held=false}}}};
-function runtime({store=new Map(),locks,fetch=async()=>({ok:true,status:200,json:async()=>({success:true})}),prefix='/kora-stock/',setFailure=()=>false}={}){
+function runtime({store=new Map(),locks,fetch=async()=>({ok:true,status:200,json:async()=>({success:true})}),prefix='/kora-stock/',origin='https://abdulfet.github.io',setFailure=()=>false}={}){
  const ctx={console,Math,Date,Intl,TextEncoder,URL,URLSearchParams,AbortController,setTimeout,clearTimeout,setInterval,clearInterval,
- navigator:{onLine:true,locks},location:{origin:'https://abdulfet.github.io',pathname:prefix+'index.html',href:'https://abdulfet.github.io'+prefix+'index.html?access_token=SENSITIVE#refresh_token=SENSITIVE'},
+ navigator:{onLine:true,locks},location:{origin,pathname:prefix+'index.html',href:origin+prefix+'index.html?access_token=SENSITIVE#refresh_token=SENSITIVE'},
  localStorage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>{if(setFailure(k))throw Error('quota');store.set(k,String(v))},removeItem:k=>store.delete(k)},
  document:{hidden:false,documentElement:{getAttribute:()=>null,setAttribute(){}},addEventListener(){},getElementById:()=>null,querySelector:()=>null,querySelectorAll:()=>[]},addEventListener(){},fetch};
  ctx.window=ctx;ctx.globalThis=ctx;vm.runInNewContext(src,ctx);return {K:ctx.Kora,store};
@@ -27,6 +27,15 @@ test('dynamic directory and referral URL never forward auth query or fragment',(
   a.equal(K.safePublicShareUrl('https://abdulfet.github.io/kora-stock/?ref=BRK-123&item=abc_1&code=secret&refresh_token=secret#access_token=secret'),host+'?ref=BRK-123&item=abc_1');
   a.equal(K.safePublicShareUrl('https://verification.example/verify?id=doc&access_token=secret#refresh_token=secret'),'https://verification.example/verify?id=doc');
  }
+});
+test('stable Master root preserves referrals, never leaks old or new auth callback parameters',()=>{
+ const {K}=runtime({origin:'https://master.korastock.et',prefix:'/'});
+ a.equal(K.getPublicBaseUrl(),'https://master.korastock.et/');
+ for(const url of ['https://abdulfet.github.io/Kora-Stock-master/','https://abdulfet.github.io/kora-stock/','https://master.korastock.et/','https://master.korastock.et/auth-onboarding.html']){
+  a.equal(K.safePublicShareUrl(url+'?ref=BRK-123&item=abc_1&code=secret&refresh_token=secret#secret'),'https://master.korastock.et/?ref=BRK-123&item=abc_1');
+ }
+ const old=runtime({prefix:'/Kora-Stock-master/'});
+ a.equal(old.K.safePublicShareUrl('https://master.korastock.et/?ref=BRK-123&code=secret'),'https://abdulfet.github.io/Kora-Stock-master/?ref=BRK-123');
 });
 test('two same-origin path clients serialize replay and preserve jobs queued during await',async()=>{
  const store=new Map(),locks=mkLocks();let start,release;const calls=[],started=new Promise(r=>start=r);

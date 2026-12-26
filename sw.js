@@ -6,8 +6,8 @@
 // service-worker registration. Never reuse or delete another scope's cache.
 const SCOPE = new URL(self.registration.scope);
 const CACHE_PREFIX = 'korastock-scope:' + encodeURIComponent(SCOPE.href) + ':';
-const SHELL_CACHE = CACHE_PREFIX + 'korastock-shell-v51-rename-rc1';
-const CDN_CACHE = CACHE_PREFIX + 'korastock-cdn-v51-rename-rc1';
+const SHELL_CACHE = CACHE_PREFIX + 'korastock-shell-v51-domain-review';
+const CDN_CACHE = CACHE_PREFIX + 'korastock-cdn-v51-domain-review';
 const VOICE_CACHE = CACHE_PREFIX + 'korastock-voice-v51';
 const INDEX = new URL('./index.html', SCOPE).href;
 

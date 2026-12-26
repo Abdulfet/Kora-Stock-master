@@ -45,9 +45,11 @@
     try {
       const u = new URL(String(value), base);
       if (u.protocol !== 'https:' || u.username || u.password) return base;
-      if (u.origin === global.location.origin && /^\/(?:kora-stock|Kora-Stock-master)(?:\/|$)/.test(u.pathname)) {
-        return buildPublicReferralUrl(u.searchParams.get('ref'), u.searchParams.get('item'));
-      }
+      const masterPagesPath=/^\/(?:kora-stock|Kora-Stock-master)(?:\/|$)/.test(u.pathname);
+      const sameProjectRoute=(u.origin===global.location.origin && masterPagesPath) ||
+        (u.origin==='https://abdulfet.github.io' && masterPagesPath) ||
+        (u.origin==='https://master.korastock.et' && (u.pathname==='/' || u.pathname==='/index.html' || u.pathname==='/auth-onboarding.html'));
+      if (sameProjectRoute) return buildPublicReferralUrl(u.searchParams.get('ref'), u.searchParams.get('item'));
       // Explicit document verification links can be on another HTTPS site.
       // Never pass known credential-bearing query keys or URL fragments.
       for (const key of [...u.searchParams.keys()]) if (/^(access_token|refresh_token|provider_token|provider_refresh_token|id_token|session_token|auth_token|jwt|sb_flow_id|code_verifier|password|apikey|api_key)$/i.test(key)) u.searchParams.delete(key);

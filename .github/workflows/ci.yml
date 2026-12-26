@@ -29,4 +29,5 @@ jobs:
         run: |
           node tests/kora-auth-browser.test.cjs
           node tests/commerce-integrated.cjs
+          KORASTOCK_PUBLIC_ORIGIN=https://master.korastock.et node tests/commerce-integrated.cjs
           node tests/rename-path-browser.cjs
