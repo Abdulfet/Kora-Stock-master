@@ -6,7 +6,7 @@ on:
     paths:
       - '.github/workflows/supabase-rest-review.yml'
       - 'tests/supabase-rest-review/**'
-      - 'supabase/review/commerce-owner-drift-review.sql'
+      - 'supabase/review/**'
 permissions:
   contents: read
 jobs:
