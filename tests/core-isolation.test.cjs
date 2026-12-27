@@ -8,7 +8,7 @@ function runtime(){
  addEventListener:(k,fn)=>(events[k]??=[]).push(fn),
  fetch:(u,o)=>{requests.push([u,o]);return new Promise(r=>finish=r);}};
  ctx.window=ctx;ctx.globalThis=ctx;vm.runInNewContext(fs.readFileSync(corePath,'utf8'),ctx);
- return {K:ctx.Kora,store,events,requests,finish:()=>finish({status:200,ok:true,json:async()=>({success:true,organization:{id:'legacy-tenant'}})})};
+ return {K:ctx.Kora,store,events,requests,finish:(response={status:200,ok:true,json:async()=>({success:true,organization:{id:'legacy-tenant'}})})=>finish(response)};
 }
 test('modern initial gate blocks auto-sync, explicit legacy choice resumes only until permanent lock',async()=>{
  const {K,store,requests}=runtime();K.api.setSession({token:'legacy'});K.api.enqueueJob('legacy_write',{x:1});const q=store.get(K.CONFIG.QUEUE_KEY);
@@ -39,4 +39,15 @@ test('unsaved edits cannot overwrite newer cross-tab data',()=>{
  K.flushSaveState();a.equal(JSON.parse(store.get(K.CONFIG.STORE_KEY)).inventory[0].id,'newer');
  const backup=[...store.keys()].find(k=>k.startsWith('korastock.workspace.legacy-conflict.v1:'));
  a.equal(JSON.parse(store.get(backup)).inventory[1].id,'unsaved');
+});
+
+test('optional token-free referral denial never logs out or clears the legacy snapshot; auth failure still locks',async()=>{
+ const h=runtime(),K=h.K;K.api.setSession({token:'legacy'});h.store.set(K.CONFIG.SNAPSHOT_KEY,'original-snapshot');
+ K.api.enqueueJob('legacy_write',{x:1});const queue=h.store.get(K.CONFIG.QUEUE_KEY);
+ const referral=K.api.callRpc('rpc_track_broker_click',{p_ref_code:'SYNTHETIC'});h.finish({status:401,ok:false,json:async()=>({message:'permission denied'})});
+ await a.rejects(referral,/REFERRAL_TRACK_UNAVAILABLE/);a.equal(K.api.getToken(),'legacy');
+ a.equal(h.store.get(K.CONFIG.SNAPSHOT_KEY),'original-snapshot');a.equal(h.store.get(K.CONFIG.QUEUE_KEY),queue);
+ const verify=K.api.callRpc('rpc_verify_pin',{p_token:'legacy',p_pin:'synthetic'});h.finish({status:401,ok:false,json:async()=>({message:'UNAUTHORIZED'})});
+ await a.rejects(verify,/UNAUTHORIZED/);a.equal(K.api.getSession(),null);a.equal(h.store.has(K.CONFIG.SNAPSHOT_KEY),false);
+ a.equal(h.store.get(K.CONFIG.QUEUE_KEY),queue);
 });

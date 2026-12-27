@@ -188,7 +188,7 @@
       try {
         const sess=await auth.session();
         if(safeId(sess?.user?.id)===old.scope.user_id&&online()){
-          await auth.rpc('rpc_revoke_workspace_session',{p_token:old.token});
+          await auth.rpc('rpc_revoke_workspace_session',{p_token:old.token},old.scope.user_id);
         }
       }catch{/* short expiry and server session binding still apply */}
     }
@@ -208,7 +208,9 @@
         if(ticket===epoch&&!stopped){
           // Any failed context transition stays locked instead of restoring stale data.
           invalidateNow('locked');
-          problem=['REAUTH_REQUIRED','AUTH_REQUIRED','AUTH_SCOPE_MISMATCH'].includes(err?.message)?'REAUTH_REQUIRED':
+          const code=err?.message;
+          problem=['REAUTH_REQUIRED','AUTH_REQUIRED','AUTH_SCOPE_MISMATCH','ACCOUNT_MISMATCH'].includes(code)?'REAUTH_REQUIRED':
+            ['WORKSPACE_CREATE_BUSY','WORKSPACE_CREATE_STORAGE','WORKSPACE_CREATE_PENDING','WORKSPACE_CREATE_RECOVERY_REQUIRED'].includes(code)?code:
             (!online()?'NETWORK_REQUIRED':'WORKSPACE_UNAVAILABLE');
           emit();
         }
@@ -230,7 +232,7 @@
       return out;
     }
     async function list(ticket,id){
-      const result=await auth.workspaces.list();owns(ticket);
+      const result=await auth.workspaces.list(id);owns(ticket);
       const sess=await auth.session();owns(ticket);assert(safeId(sess?.user?.id)===id,'AUTH_SCOPE_MISMATCH');
       scopes=cleanScopes(result);accountId=id;return result;
     }
@@ -276,9 +278,9 @@
       assert(scopes.some(o=>o.id===orgId),'WORKSPACE_NOT_AUTHORIZED');
       let bridge=null;
       try {
-        const result=await auth.workspaces.activate(orgId,branchId);
+        const result=await auth.workspaces.activate(orgId,branchId,id);
         bridge=validBridge(result,orgId,id,branchId); owns(ticket);
-        const boot=await auth.rpc('rpc_get_workspace_bootstrap',{p_token:bridge.token,p_branch_id:bridge.scope.branch_id});
+        const boot=await auth.rpc('rpc_get_workspace_bootstrap',{p_token:bridge.token,p_branch_id:bridge.scope.branch_id},id);
         owns(ticket);
         const sess=await auth.session();owns(ticket);assert(safeId(sess?.user?.id)===id,'AUTH_SCOPE_MISMATCH');
         const next=validSnapshot(boot,bridge);
@@ -295,13 +297,14 @@
         emit();return getView();
       }catch(err){await revoke(bridge);throw err;}
     }
-    function activateOrganization(orgId,branchId=null) {
-      return schedule(async(ticket,old)=>{await cleanup(old,ticket);return activate(ticket,orgId,branchId);});
+    function activateOrganization(orgId,branchId=null,expected=null) {
+      const bound=expected||accountId||active?.scope.user_id||null;
+      return schedule(async(ticket,old)=>{await cleanup(old,ticket);return activate(ticket,orgId,branchId,bound);});
     }
-    function rememberVerifiedAccount(){
+    function rememberVerifiedAccount(expected=null){
       return schedule(async(ticket,old)=>{
         await cleanup(old,ticket);
-        const {id}=await verify(ticket);
+        const {id}=await verify(ticket,expected);
         await list(ticket,id);
         phase='select';emit();return getView();
       },{reset:true});
@@ -337,10 +340,11 @@
       },{reset:true});
     }
     function provision(method,value){
+      const bound=accountId||active?.scope.user_id||null;
       return schedule(async(ticket,old)=>{
         await cleanup(old,ticket);
-        const {id}=await verify(ticket);
-        const result=method==='create'?await auth.workspaces.create(value):await auth.workspaces.join(value);
+        const {id}=await verify(ticket,bound);
+        const result=method==='create'?await auth.workspaces.create(value,id):await auth.workspaces.join(value,id);
         owns(ticket);
         assert(result?.success===true&&safeId(result.organization?.id),'WORKSPACE_PROVISION_FAILED');
         // No authority derived from form or mutation response alone; activate re-lists active membership.
@@ -376,8 +380,9 @@
         if(!stopped&&ticket===epoch&&safeId(s?.user?.id)===id&&typeof s.access_token==='string'&&typeof s.refresh_token==='string') vault.set(id,{access_token:s.access_token,refresh_token:s.refresh_token});
       }).catch(()=>{});
       // Sign-out and unexpected identity swaps must lock immediately, not wait for a later RPC.
-      if(active&&(!id||id!==active.scope.user_id)){
-        ++epoch; const old=invalidateNow('locked',true); if(event==='SIGNED_OUT')vault.delete(old.scope.user_id);
+      const displayedId=active?.scope.user_id||(phase==='select'?accountId:null);
+      if(displayedId&&(!id||id!==displayedId)){
+        ++epoch;invalidateNow('locked',true); if(event==='SIGNED_OUT')vault.delete(displayedId);
         problem='REAUTH_REQUIRED';emit();Promise.resolve(auth.unsubscribeAll()).catch(()=>{});
       }
     }
@@ -466,6 +471,7 @@
       const branch=labeled(form,t('ዋና ቅርንጫፍ','Main branch'),input(t('ዋና','Main')));
       const currency=labeled(form,t('ገንዘብ','Currency'),select([['ETB','ETB'],['USD','USD']]));
       const requestId=global.crypto.randomUUID();
+      text(form,'p',t('ጥያቄው ከተቋረጠ የድርጅቶችን ዝርዝር ፈትሽና በቀዳሚው መረጃ ብቻ ሞክር።','If interrupted, check your workspaces and retry only the original details.'),'kw-notice');
       action=()=>construct().createOrganization({name:name.value.trim(),industry:industry.value,branch:branch.value.trim(),currency:currency.value,requestId});
     }else{
       const code=labeled(form,t('የግብዣ ኮድ / ሊንክ ቶክን','Invite code / link token'),input('123456',256));
@@ -500,8 +506,12 @@
       if(v.active){const legacy=(()=>{try{return global.localStorage.getItem(LEGACY_QUEUE)!==null;}catch{return false;}})();
         if(legacy)text(main,'p',t('የቀድሞ ያልተለዩ ኦፍላይን መዝገቦች አልተላኩም።','Unscoped legacy offline records remain preserved; not sent.'),'kw-notice');}
     }else{
-      text(main,'p',v.problem==='REAUTH_REQUIRED'?t('እንደገና ይግቡ','Reauthenticate to continue'):
-        v.problem?t('ድርጅቱን መጫን አልተቻለም','Workspace unavailable; retry or sign in'):t('ድርጅት ይምረጡ','Select an organization'));
+      const createProblem={WORKSPACE_CREATE_BUSY:t('ሌላ ጥያቄ በሂደት ላይ ነው። ቆይተው ይሞክሩ።','Another creation request is in progress. Wait and retry.'),
+        WORKSPACE_CREATE_STORAGE:t('ጥያቄውን ማስቀመጥ አልተቻለም። ማከማቻውን አያጥፉ።','Cannot safely save the request. Do not clear browser storage.'),
+        WORKSPACE_CREATE_PENDING:t('ቀዳሚው ጥያቄ አልተረጋገጠም። ዝርዝሩን ፈትሸው በቀዳሚው መረጃ ብቻ ይሞክሩ።','Previous request unconfirmed. Check your workspaces and retry only the original details.'),
+        WORKSPACE_CREATE_RECOVERY_REQUIRED:t('ቀዳሚውን ጥያቄ ያረጋግጡ። ምትክ ጥያቄ አይፍጠሩ።','Reconcile the prior request; do not create a replacement.')};
+      text(main,'p',createProblem[v.problem]||(v.problem==='REAUTH_REQUIRED'?t('እንደገና ይግቡ','Reauthenticate to continue'):
+        v.problem?t('ድርጅቱን መጫን አልተቻለም','Workspace unavailable; retry or sign in'):t('ድርጅት ይምረጡ','Select an organization')));
       button(main,t('ድርጅቶቼ','My organizations'),()=>{sheet=true;report();});
       button(main,t('ወደ መግቢያ','Sign in'),()=>{display=false;root().hidden=true;global.KoraAuth.openGate({});});
     }
@@ -543,13 +553,13 @@
     });
   }
   global.KoraWorkspace=Object.freeze({
-    async activateOrganization(id,b=null){
+    async activateOrganization(id,b=null,expected=null){
       display=true;sheet=false;
-      try{await construct().activateOrganization(id,b);return {success:true};}
+      try{await construct().activateOrganization(id,b,expected);return {success:true};}
       catch{display=false;root().hidden=true;return false;}
     },
     allowLegacyLogin(){return global.Kora?.resumeLegacyGate?.()===true;},
-    rememberVerifiedAccount(){display=false;root().hidden=true;return construct().rememberVerifiedAccount();},
+    rememberVerifiedAccount(expected=null){display=false;root().hidden=true;return construct().rememberVerifiedAccount(expected);},
     open(){display=true;sheet=true;report();},
     beginAddAccount(){return transition(()=>construct().beginAddAccount());},
     selectAccount(id){return transition(()=>construct().selectAccount(id));},

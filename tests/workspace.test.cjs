@@ -95,3 +95,20 @@ test('preview mutation deny and cross-tab queue lock unavailable',async()=>{
  const q2=createScopedQueue({storage,getScope:()=>scope,isCurrent:()=>true,newId:()=>X,policies:{move:()=>true}});
  await a.rejects(q2.enqueue('move',{qty:1}),/QUEUE_LOCK_UNAVAILABLE/);
 });
+
+test('stale workspace selection or creation cannot adopt a replacement Auth user',async()=>{
+ let h=harness(),e=h.e;await e.rememberVerifiedAccount(U);h.setUser(V);
+ await a.rejects(e.activateOrganization(B,null,U),/REAUTH_REQUIRED/);
+ a.equal(e.getView().snapshot,null);a.equal(h.calls.filter(x=>Array.isArray(x)&&x[0]==='activate').length,0);e.dispose();
+ h=harness();e=h.e;await e.rememberVerifiedAccount(U);h.setUser(V);
+ await a.rejects(e.createOrganization({name:'Old form'}),/REAUTH_REQUIRED/);a.equal(e.getView().snapshot,null);e.dispose();
+ h=harness();e=h.e;await e.rememberVerifiedAccount(U);a.ok(e.getView().organizations.length);
+ e.onAuthEvent('SIGNED_IN',V);a.equal(e.getView().accountId,null);a.deepEqual(e.getView().organizations,[]);a.equal(e.getView().problem,'REAUTH_REQUIRED');e.dispose();
+});
+
+test('bridge bootstrap and revoke are explicitly bound to the verified person',async()=>{
+ const h=harness(),e=h.e,orig=h.auth.rpc;const bound=[];
+ h.auth.rpc=async(name,args,expected)=>{bound.push([name,expected]);a.equal(expected,U);return orig(name,args);};
+ await e.activateOrganization(A);await e.activateOrganization(B);
+ a.deepEqual(bound,[['rpc_get_workspace_bootstrap',U],['rpc_revoke_workspace_session',U],['rpc_get_workspace_bootstrap',U]]);e.dispose();
+});

@@ -1,0 +1,29 @@
+name: Master Auth continuation (synthetic only)
+on:
+  push:
+    branches: [dot/master-auth-continuation-20261227]
+permissions:
+  contents: read
+jobs:
+  changed-auth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Verify only touched Auth and legacy scope suites
+        run: |
+          node --check kora-auth.js
+          node --check kora-workspace.js
+          node --check kora-core.js
+          node --test tests/kora-auth.test.mjs tests/workspace.test.cjs tests/core-isolation.test.cjs
+      - name: Reproduce unknown creation reply in the actual Master entry
+        run: |
+          npm install --no-save --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          test -x "$CHROMIUM_PATH"
+          node tests/master-auth-recovery-browser.cjs

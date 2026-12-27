@@ -72,7 +72,8 @@
     return ['INVALID_PHONE','INVALID_EMAIL','INVALID_NAME','INVALID_INVITE','INVALID_ORG','INVALID_BRANCH',
       'INVALID_INDUSTRY','INVALID_CURRENCY','INVALID_ACCOUNT','WEAK_PASSWORD','SECURE_CONTEXT_REQUIRED',
       'BACKEND_UNAVAILABLE','AUTH_REQUIRED','ACCOUNT_MISMATCH','NO_ACCESS','INVITE_INVALID','RATE_LIMIT',
-      'OTP_FAILED','VERIFY_EMAIL','NETWORK','PROVIDER_DISABLED'].includes(code)?code:'AUTH_FAILED';
+      'OTP_FAILED','VERIFY_EMAIL','NETWORK','PROVIDER_DISABLED','WORKSPACE_CREATE_BUSY','WORKSPACE_CREATE_STORAGE',
+      'WORKSPACE_CREATE_PENDING','WORKSPACE_CREATE_RECOVERY_REQUIRED'].includes(code)?code:'AUTH_FAILED';
   }
   function memoryStorage(tabStorage, namespace='kora-modern-auth') {
     const memory=new Map();
@@ -82,6 +83,49 @@
       setItem(key,value){if(isVerifier(key)&&tabStorage)try{tabStorage.setItem(key,String(value));return;}catch{}; memory.set(key,String(value));},
       removeItem(key){if(isVerifier(key)&&tabStorage)try{tabStorage.removeItem(key);}catch{}; memory.delete(key);}
     });
+  }
+  // Creation is not a stock write, but still a durable mutation. Both onboarding and the
+  // workspace switcher use this one account-scoped intent. Do not keep names or credentials
+  // in persistent storage. An ambiguous request cannot be replaced by another payload.
+  const CREATE_INTENT_PREFIX='korastock.workspace.create-intent.v1:';
+  async function workspaceFingerprint(details){
+    if(!global.crypto?.subtle||typeof TextEncoder!=='function')throw new Error('WORKSPACE_CREATE_STORAGE');
+    const bytes=new Uint8Array(await global.crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(details))));
+    return Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');
+  }
+  function workspaceCreateIntent({storage,lock,digest=workspaceFingerprint}){
+    return async function({userId,requestId,details},send){
+      if(!UUID.test(userId)||!UUID.test(requestId)||typeof send!=='function')throw new Error('AUTH_REQUIRED');
+      if(!storage||typeof lock!=='function')throw new Error('WORKSPACE_CREATE_STORAGE');
+      const fingerprint=await digest(details);
+      if(!/^[a-f0-9]{64}$/.test(fingerprint))throw new Error('WORKSPACE_CREATE_STORAGE');
+      const key=CREATE_INTENT_PREFIX+userId.toLowerCase();
+      return lock(key,async()=>{
+        let raw,prior=null;
+        try{raw=storage.getItem(key);}catch{throw new Error('WORKSPACE_CREATE_STORAGE');}
+        if(raw!==null){
+          try{prior=JSON.parse(raw);}catch{throw new Error('WORKSPACE_CREATE_RECOVERY_REQUIRED');}
+          if(!prior||prior.version!==1||!UUID.test(prior.request_id||'')||!(/^[a-f0-9]{64}$/.test(prior.fingerprint||''))||
+            !['pending','confirmed'].includes(prior.status)||(prior.status==='confirmed'&&!UUID.test(prior.organization_id||'')))
+            throw new Error('WORKSPACE_CREATE_RECOVERY_REQUIRED');
+        }
+        if(prior?.status==='pending'&&prior.fingerprint!==fingerprint)throw new Error('WORKSPACE_CREATE_PENDING');
+        const id=prior?.fingerprint===fingerprint?prior.request_id:requestId;
+        const record={version:1,request_id:id,fingerprint,status:'pending'};
+        const write=v=>{try{const value=JSON.stringify(v);storage.setItem(key,value);
+          if(storage.getItem(key)!==value)throw new Error();}catch{throw new Error('WORKSPACE_CREATE_STORAGE');}};
+        // Verify durable intent BEFORE dispatching a first request. Confirmation writes
+        // failing after commit retain the same request ID; never issue a replacement.
+        if(prior?.fingerprint!==fingerprint||prior.status!=='confirmed')write(record);
+        const result=await send(id);
+        const org=result?.organization?.id;
+        if(result?.success!==true||!UUID.test(org||''))throw new Error('WORKSPACE_CREATE_RECOVERY_REQUIRED');
+        if(prior?.fingerprint===fingerprint&&prior.status==='confirmed'&&prior.organization_id!==org)
+          throw new Error('WORKSPACE_CREATE_RECOVERY_REQUIRED');
+        write({...record,status:'confirmed',organization_id:org});
+        return result;
+      });
+    };
   }
   function createAuthService(createClient, settings) {
     if(typeof createClient!=='function') throw new Error('BACKEND_UNAVAILABLE');
@@ -104,12 +148,19 @@
       if(!result||result.error) throw new Error(serverError(result?.error));
       return result.data;
     };
-    const rpc=async(name,params={})=>{
+    const createIntent=workspaceCreateIntent({storage:settings.intentStorage,lock:settings.intentLock,digest:settings.intentDigest});
+    const rpc=async(name,params={},expected=null)=>{
       // Whitelist only the modern RPCs; never accidentally invoke legacy p_token APIs.
       if(!['rpc_list_my_workspaces','rpc_upsert_profile','rpc_create_organization_workspace',
         'rpc_join_organization_by_code','rpc_switch_organization','rpc_get_workspace_bootstrap','rpc_revoke_workspace_session'].includes(name)) throw new Error('NO_ACCESS');
-      await verifiedUser();
-      const value=await unwrap(client.rpc(name,params));
+      const verified=await verifiedContext();
+      if(expected&&verified.user.id!==expected)throw new Error('ACCOUNT_MISMATCH');
+      // Supabase's default fetch resolves the SDK's current token asynchronously. Pin the
+      // verified bearer to this builder so an account swap cannot send the old form as B.
+      const query=client.rpc(name,params);
+      if(typeof query?.setHeader!=='function')throw new Error('BACKEND_UNAVAILABLE');
+      const value=await unwrap(query.setHeader('Authorization','Bearer '+verified.accessToken));
+      if((await session())?.user?.id!==verified.user.id)throw new Error('ACCOUNT_MISMATCH');
       if(!value||value.success!==true) {
         const code=String(value?.error||'AUTH_FAILED');
         if(name==='rpc_join_organization_by_code'&&code!=='RATE_LIMIT') throw new Error('INVITE_INVALID');
@@ -118,12 +169,13 @@
       return value;
     };
     async function session(){return (await unwrap(client.auth.getSession()))?.session||null;}
-    async function verifiedUser(){
-      const s=await session();if(!s?.access_token) throw new Error('AUTH_REQUIRED');
-      const u=(await unwrap(client.auth.getUser()))?.user;
-      if(!u?.id||!UUID.test(u.id)||u.id!==s.user?.id) throw new Error('ACCOUNT_MISMATCH');
-      return u;
+    async function verifiedContext(){
+      const s=await session();if(typeof s?.access_token!=='string'||!s.access_token)throw new Error('AUTH_REQUIRED');
+      const u=(await unwrap(client.auth.getUser(s.access_token)))?.user;
+      if(!u?.id||!UUID.test(u.id)||u.id!==s.user?.id||(await session())?.user?.id!==u.id)throw new Error('ACCOUNT_MISMATCH');
+      return {user:u,accessToken:s.access_token};
     }
+    async function verifiedUser(){return (await verifiedContext()).user;}
     async function setSession(tokens, expectedUserId){
       if(!tokens?.access_token||!tokens?.refresh_token) throw new Error('AUTH_REQUIRED');
       if(expectedUserId && !UUID.test(expectedUserId)) throw new Error('INVALID_ACCOUNT');
@@ -137,7 +189,12 @@
       return u;
     }
     const auth=Object.freeze({
-      session,verifiedUser,setSession,rpc,providers,
+      session,verifiedUser,setSession,providers,
+      // Raw create/profile/switch calls must not bypass the checked UI methods.
+      async rpc(name,params,expected=null){
+        if(!['rpc_get_workspace_bootstrap','rpc_revoke_workspace_session'].includes(name))throw new Error('NO_ACCESS');
+        return rpc(name,params,expected);
+      },
       async signInEmail(email,password){
         configured('email');const e=normalizeEmail(email);
         if(typeof password!=='string'||!password||password.length>512) throw new Error('AUTH_FAILED');
@@ -190,15 +247,15 @@
         });
         return ()=>data?.subscription?.unsubscribe();
       },
-      async profile(name,mode){
+      async profile(name,mode,expected=null){
         if(!ACCOUNT_MODES.has(mode)) throw new Error('INVALID_ACCOUNT');
-        return rpc('rpc_upsert_profile',{p_full_name:fullName(name),p_account_mode:mode});
+        return rpc('rpc_upsert_profile',{p_full_name:fullName(name),p_account_mode:mode},expected);
       },
       workspaces:Object.freeze({
-        list:()=>rpc('rpc_list_my_workspaces'),
-        async activate(id,branchId=null){if(!UUID.test(String(id||''))||(branchId!==null&&!UUID.test(String(branchId)))) throw new Error('NO_ACCESS');
-          return rpc('rpc_switch_organization',{p_organization_id:id,p_branch_id:branchId});},
-        async create(input){
+        list:(expected=null)=>rpc('rpc_list_my_workspaces',{},expected),
+        async activate(id,branchId=null,expected=null){if(!UUID.test(String(id||''))||(branchId!==null&&!UUID.test(String(branchId)))) throw new Error('NO_ACCESS');
+          return rpc('rpc_switch_organization',{p_organization_id:id,p_branch_id:branchId},expected);},
+        async create(input,expected=null){
           const name=text(input?.name,120),branch=text(input?.branch,120),industry=String(input?.industry||''),
             currency=String(input?.currency||''),requestId=String(input?.requestId||'');
           if(name.length<2||name.length>120) throw new Error('INVALID_ORG');
@@ -206,10 +263,13 @@
           if(!INDUSTRIES.some(x=>x[0]===industry))throw new Error('INVALID_INDUSTRY');
           if(!['ETB','USD'].includes(currency))throw new Error('INVALID_CURRENCY');
           if(!UUID.test(requestId))throw new Error('AUTH_FAILED');
-          return rpc('rpc_create_organization_workspace',{p_name:name,p_industry_type:industry,
-            p_branch_name:branch,p_currency:currency,p_request_id:requestId});
+          const {id:userId}=await verifiedUser();
+          if(expected&&userId!==expected)throw new Error('ACCOUNT_MISMATCH');
+          return createIntent({userId,requestId,details:[name,industry,branch,currency]},id=>
+            rpc('rpc_create_organization_workspace',{p_name:name,p_industry_type:industry,
+              p_branch_name:branch,p_currency:currency,p_request_id:id},userId));
         },
-        async join(code){return rpc('rpc_join_organization_by_code',{p_invite_code:inviteCode(code)});}
+        async join(code,expected=null){return rpc('rpc_join_organization_by_code',{p_invite_code:inviteCode(code)},expected);}
       })
     });
     return auth;
@@ -268,7 +328,11 @@
     VERIFY_EMAIL:['እባክህ ኢሜይልህን አረጋግጥ።','Please confirm your email before signing in.'],
     WEAK_PASSWORD:['ቢያንስ 12 ፊደሎች ያሉት የይለፍ ቃል ተጠቀም።','Use a password of at least 12 characters.'],
     NETWORK:['ኢንተርኔትህን ፈትሽና ሞክር።','Check your connection and try again.'],
-    NO_ACCESS:['የድርጅቱ ፈቃድ አልተረጋገጠም።','Access to this workspace could not be verified.']
+    NO_ACCESS:['የድርጅቱ ፈቃድ አልተረጋገጠም።','Access to this workspace could not be verified.'],
+    WORKSPACE_CREATE_BUSY:['ሌላ የድርጅት መክፈቻ ጥያቄ በሂደት ላይ ነው። ቆይተህ ሞክር።','A business creation request is already in progress. Wait and retry.'],
+    WORKSPACE_CREATE_STORAGE:['የድርጅት ጥያቄውን በደህንነት ማስቀመጥ አልተቻለም። ማከማቻውን አታጥፋ።','Business creation cannot safely save its request. Do not clear browser storage.'],
+    WORKSPACE_CREATE_PENDING:['ቀዳሚው ጥያቄ አልተረጋገጠም። የድርጅቶችን ዝርዝር ፈትሽና በቀዳሚው መረጃ ብቻ ሞክር።','A previous request is unconfirmed. Check your workspaces and retry only the original details.'],
+    WORKSPACE_CREATE_RECOVERY_REQUIRED:['የቀዳሚው ጥያቄ ማረጋገጫ ያስፈልጋል። አዲስ ጥያቄ አትፍጠር።','The prior request needs reconciliation. Do not create a replacement request.']
   };
   const roleWords={owner:['ባለቤት','Owner'],admin:['አስተዳዳሪ','Admin'],manager:['ማኔጀር','Manager'],staff:['ሠራተኛ','Staff'],viewer:['ተመልካች','Viewer']};
   function mount(options){
@@ -363,9 +427,11 @@
         await auth.signOut({scope:'local'}).catch(()=>{});
         throw new Error('ACCOUNT_MISMATCH');
       }
-      await global.KoraWorkspace.rememberVerifiedAccount();
-      const data=await auth.workspaces.list();
+      await global.KoraWorkspace.rememberVerifiedAccount(user.id);
       if(at!==epoch)return;
+      const data=await auth.workspaces.list(user.id);
+      if(at!==epoch)return;
+      model.verifiedUserId=user.id;
       model.profile=data.profile||null;
       model.name=model.name||model.profile?.full_name||user.user_metadata?.full_name||user.user_metadata?.name||'';
       model.orgs=Array.isArray(data.organizations)?data.organizations.filter(x=>UUID.test(String(x?.id||''))&&x.status==='active'&&roleWords[x.role]):[];
@@ -379,13 +445,15 @@
       if(at!==epoch)return;
       // Workspace engine alone performs verified membership + context-bootstrap/hydration.
       // A false/undefined result is not a successful login.
-      const ok=await global.KoraWorkspace.activateOrganization(id);
+      if(!model.verifiedUserId)throw new Error('AUTH_REQUIRED');
+      const ok=await global.KoraWorkspace.activateOrganization(id,null,model.verifiedUserId);
       if(ok!==true && !(ok&&ok.success===true))throw new Error('NO_ACCESS');
-      if(at===epoch){model.busy=false;host.hidden=true;}
+      if(at===epoch){model.busy=false;active=false;host.hidden=true;}
     }
     async function ensureProfile(mode,at){
       const n=fullName(model.name);
-      await auth.profile(n,mode);
+      if(!model.verifiedUserId)throw new Error('AUTH_REQUIRED');
+      await auth.profile(n,mode,model.verifiedUserId);
       if(at!==epoch)throw new Error('AUTH_REQUIRED');
       model.name=n;
     }
@@ -458,7 +526,7 @@
         const key=JSON.stringify(details);
         if(!model.request||model.request.key!==key)model.request={key,id:global.crypto.randomUUID()};
         await ensureProfile('business',at);
-        const result=await auth.workspaces.create({...details,requestId:model.request.id});
+        const result=await auth.workspaces.create({...details,requestId:model.request.id},model.verifiedUserId);
         const id=result.organization?.id;if(!UUID.test(String(id||'')))throw new Error('AUTH_FAILED');
         await activate(id,at);
       }),[n.wrap,i.wrap,b.wrap,c.wrap,submit('start'),button('back',()=>go('path'),'ksa-link')]);
@@ -468,7 +536,7 @@
       // Prefill invitation code from trusted sanitized fragment? URL context is consumed once by bootstrap.
       if(model.pendingInvite) code.input.value=model.pendingInvite;
       return form(()=>{model.name=n.input.value;const c=code.input.value;work(async(at)=>{
-        await ensureProfile('team',at);const r=await auth.workspaces.join(c);
+        await ensureProfile('team',at);const r=await auth.workspaces.join(c,model.verifiedUserId);
         const id=r.organization?.id;if(!UUID.test(String(id||'')))throw new Error('INVITE_INVALID');
         model.pendingInvite=null;await activate(id,at);
       })},[element('h2',{text:l('team')}),n.wrap,code.wrap,submit('join'),button('back',()=>go('path'),'ksa-link')]);
@@ -533,11 +601,16 @@
       if(callbackCode)await work(async(at)=>verified(await auth.consumeCallback(callbackCode,flowId),at));
       else if(await auth.session().catch(()=>null)) await work(async(at)=>verified(await auth.verifiedUser(),at));
     }
+    // A retained form belongs to its verified person, not whichever Auth session
+    // happens to be current when its next button is pressed. Clear stale UI immediately.
+    auth.onSessionChange((event,id)=>{
+      if(event!=='INITIAL_SESSION'&&active&&model.verifiedUserId&&id!==model.verifiedUserId){openGate({});error('ACCOUNT_MISMATCH');}
+    });
     return {openGate,boot,render};
   }
   let api=null,ui=null;
   const KoraAuth=Object.freeze({
-    createAuthService,memoryStorage,normalizePhone,normalizeEmail,fullName,passwordScore,inviteCode,
+    createAuthService,memoryStorage,normalizePhone,normalizeEmail,fullName,passwordScore,inviteCode,workspaceCreateIntent,
     configure({createClient,enabled,redirectTo,providers}={}){
       if(enabled!==true) return false;
       if(api) return true;
@@ -545,7 +618,12 @@
       if(!K?.CONFIG||!global.isSecureContext||new URL(redirectTo).origin!==global.location.origin)throw new Error('SECURE_CONTEXT_REQUIRED');
       api=createAuthService(createClient||global.supabase?.createClient,{
         url:K.CONFIG.SUPABASE_URL,publishableKey:K.CONFIG.SUPABASE_ANON_KEY,secure:true,
-        redirectTo,providers,tabStorage:(()=>{try{return global.sessionStorage}catch{return null}})()
+        redirectTo,providers,tabStorage:(()=>{try{return global.sessionStorage}catch{return null}})(),
+        intentStorage:(()=>{try{return global.localStorage}catch{return null}})(),
+        intentLock:typeof global.navigator?.locks?.request==='function'?(key,fn)=>
+          global.navigator.locks.request(key,{mode:'exclusive',ifAvailable:true},l=>{
+            if(!l)throw new Error('WORKSPACE_CREATE_BUSY');return fn();
+          }):null
       });
       ui=mount({service:api,Kora:K});return true;
     },
@@ -557,10 +635,10 @@
     rpc:(...args)=>api?.rpc(...args)||Promise.reject(new Error('AUTH_REQUIRED')),
     profile:(...args)=>api?.profile(...args)||Promise.reject(new Error('AUTH_REQUIRED')),
     workspaces:Object.freeze({
-      list:()=>api?.workspaces.list()||Promise.reject(new Error('AUTH_REQUIRED')),
-      activate:(id,branchId=null)=>api?.workspaces.activate(id,branchId)||Promise.reject(new Error('AUTH_REQUIRED')),
-      create:input=>api?.workspaces.create(input)||Promise.reject(new Error('AUTH_REQUIRED')),
-      join:code=>api?.workspaces.join(code)||Promise.reject(new Error('AUTH_REQUIRED'))
+      list:(...args)=>api?.workspaces.list(...args)||Promise.reject(new Error('AUTH_REQUIRED')),
+      activate:(...args)=>api?.workspaces.activate(...args)||Promise.reject(new Error('AUTH_REQUIRED')),
+      create:(...args)=>api?.workspaces.create(...args)||Promise.reject(new Error('AUTH_REQUIRED')),
+      join:(...args)=>api?.workspaces.join(...args)||Promise.reject(new Error('AUTH_REQUIRED'))
     }),
     openGate:opts=>{if(!ui)throw new Error('BACKEND_UNAVAILABLE');ui.openGate(opts);},
     boot:()=>ui?.boot()||Promise.resolve()

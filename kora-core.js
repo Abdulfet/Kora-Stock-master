@@ -1570,6 +1570,11 @@
     const data = await res.json().catch(() => ({}));
     assertLegacy(ticket);
     if (res.status === 401 || String(data?.message || data?.error || '').includes('UNAUTHORIZED')) {
+      // This optional token-free affiliate endpoint may deliberately be denied. It is
+      // not an authentication probe and must never erase a legitimate legacy session.
+      if (fnName === 'rpc_track_broker_click' && !Object.prototype.hasOwnProperty.call(params, 'p_token')) {
+        throw new Error('REFERRAL_TRACK_UNAVAILABLE');
+      }
       setSession(null);
       removeKey(CONFIG.SNAPSHOT_KEY);
       emitApi('unauthorized', null);

@@ -7,8 +7,8 @@ const U='1a0d18cd-5c09-4d3f-879d-e527cf2a1a2d', OTHER='24d86bd1-5861-4312-86ba-1
       ORG='f6c14c6f-d0e4-49ef-bce4-5097b8bfd622', BR='e20abff1-6d1e-4a99-9cd7-55d60555ca90',
       REQ='230f1dea-223e-4657-8787-d7facfd24ee5';
 const PROJECT='https://synthetic.supabase.co';
-function fixture({providers={email:true,phone:true,google:true},verifiedId=U}={}){
-  const calls=[], store=new Map();let current=null,observer;
+function fixture({providers={email:true,phone:true,google:true},verifiedId=U,intentStore=new Map(),intentLock=async(_key,fn)=>fn()}={}){
+  const calls=[], headers=[], store=new Map();let current=null,observer;
   const result=data=>Promise.resolve({data,error:null});
   const fail=code=>Promise.resolve({data:null,error:{code}});
   const makeSession=()=>({access_token:'SYNTHETIC_ACCESS',refresh_token:'SYNTHETIC_REFRESH',user:{id:U},expires_at:Date.now()/1000+3600});
@@ -27,14 +27,16 @@ function fixture({providers={email:true,phone:true,google:true},verifiedId=U}={}
   };
   const client={auth,removeAllChannels:()=>{calls.push(['channels']);return result([])},rpc(name,params){
     calls.push(['rpc',name,params]);
-    if(name==='rpc_join_organization_by_code'&&params.p_invite_code==='999999')return result({success:false,error:'NOT_FOUND'});
-    return result({success:true,organization:{id:ORG},membership:{role:'owner'},profile:{id:U},organizations:[]});
+    const value=name==='rpc_join_organization_by_code'&&params.p_invite_code==='999999'?{success:false,error:'NOT_FOUND'}:
+      {success:true,organization:{id:ORG},membership:{role:'owner'},profile:{id:U},organizations:[]};
+    return {setHeader(k,v){headers.push([name,k,v]);return result(value);}};
   }};
   const api=KoraAuth.createAuthService((url,key,options)=>{calls.push(['init',url,key,options]);return client},{
     url:PROJECT,publishableKey:'sb_publishable_synthetic_fixture',secure:true,redirectTo:'https://review.example.test/index.html',providers,
-    tabStorage:{getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)}
+    tabStorage:{getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)},
+    intentStorage:{getItem:k=>intentStore.get(k)??null,setItem:(k,v)=>intentStore.set(k,v)},intentLock
   });
-  return {api,calls,store,auth,get current(){return current},fire:(event)=>observer(event,current)};
+  return {api,calls,headers,store,intentStore,auth,client,get current(){return current},setCurrent(v){current=v},fire:(event)=>observer(event,current)};
 }
 test('validates Ethiopian/other E.164, email, name, invite, password strength',()=>{
   assert.equal(KoraAuth.normalizePhone('0912 345 678'),'+251912345678');assert.equal(KoraAuth.normalizePhone('+1 (202) 555-0199'),'+12025550199');
@@ -126,4 +128,89 @@ test('signout and session notifications are scoped, subscriptions removable',asy
   const seen=[];const stop=f.api.onSessionChange((ev,id)=>seen.push([ev,id]));f.fire('TOKEN_REFRESHED');
   await new Promise(r=>setTimeout(r,5));assert.deepEqual(seen,[['TOKEN_REFRESHED',U]]);
   stop();await f.api.unsubscribeAll();await f.api.signOut({scope:'local'});assert.equal(await f.api.session(),null);
+});
+
+const CREATE_KEY='korastock.workspace.create-intent.v1:'+U;
+const NEXT='8813eeee-94ce-4b0b-b5dd-f16eb29ed9ab';
+const CREATE={name:'Synthetic test business',branch:'Sample Main',industry:'metal',currency:'ETB',requestId:REQ};
+const resultOrg={success:true,organization:{id:ORG}};
+const intentFixture=(store=new Map(),opts={})=>({store,storage:{getItem:k=>store.get(k)??null,setItem(k,v){store.set(k,v)}},lock:async(_k,fn)=>fn(),...opts});
+
+test('create intent survives lost reply and reload; same details reuse key, different user is isolated',async()=>{
+ const f=fixture();await f.api.signInEmail('test@example.test','pw');
+ const orig=f.client.rpc;
+ f.client.rpc=(name,args)=>{if(name==='rpc_create_organization_workspace')return {setHeader(){
+   const raw=f.intentStore.get(CREATE_KEY);assert.equal(JSON.parse(raw).request_id,REQ);assert.doesNotMatch(raw,/Synthetic test business|Sample Main|SYNTHETIC_ACCESS/);
+   f.calls.push(['lost',args]);return Promise.reject(new Error('response lost after commit'));
+ }};return orig(name,args);};
+ await assert.rejects(f.api.workspaces.create(CREATE),/response lost/);
+ assert.equal(JSON.parse(f.intentStore.get(CREATE_KEY)).status,'pending');
+ const reload=fixture({intentStore:f.intentStore});await reload.api.signInEmail('test@example.test','pw');
+ await assert.rejects(reload.api.workspaces.create({...CREATE,name:'Different business',requestId:NEXT}),/WORKSPACE_CREATE_PENDING/);
+ assert.equal(reload.calls.filter(x=>x[0]==='rpc').length,0);
+ await reload.api.workspaces.create({...CREATE,requestId:NEXT});
+ assert.equal(reload.calls.at(-1)[2].p_request_id,REQ);assert.equal(JSON.parse(f.intentStore.get(CREATE_KEY)).status,'confirmed');
+ await reload.api.workspaces.create({...CREATE,requestId:NEXT});assert.equal(reload.calls.at(-1)[2].p_request_id,REQ);
+ await reload.api.workspaces.create({...CREATE,name:'Different business',requestId:NEXT});assert.equal(reload.calls.at(-1)[2].p_request_id,NEXT);
+ const other=fixture({intentStore:f.intentStore,verifiedId:OTHER});other.setCurrent({...reload.current,user:{id:OTHER},access_token:'OTHER_ACCESS',refresh_token:'OTHER_REFRESH'});
+ await other.api.workspaces.create({...CREATE,requestId:REQ});
+ assert.equal(JSON.parse(f.intentStore.get(CREATE_KEY)).request_id,NEXT);
+ assert.equal(JSON.parse(f.intentStore.get('korastock.workspace.create-intent.v1:'+OTHER)).request_id,REQ);
+});
+
+test('intent storage errors/corruption cannot trigger a request; failed post-commit confirmation retains original identity',async()=>{
+ let sends=0;const f=intentFixture();const run=KoraAuth.workspaceCreateIntent(f);const send=async()=>{sends++;return resultOrg};
+ const input={userId:U,requestId:REQ,details:['Business','metal','Main','ETB']};
+ await assert.rejects(KoraAuth.workspaceCreateIntent({...f,lock:null})(input,send),/WORKSPACE_CREATE_STORAGE/);
+ await assert.rejects(KoraAuth.workspaceCreateIntent({...f,storage:{getItem:()=>null,setItem(){}}})(input,send),/WORKSPACE_CREATE_STORAGE/);
+ f.store.set(CREATE_KEY,'{broken');await assert.rejects(run(input,send),/WORKSPACE_CREATE_RECOVERY_REQUIRED/);assert.equal(f.store.get(CREATE_KEY),'{broken');assert.equal(sends,0);
+ f.store.delete(CREATE_KEY);
+ const failConfirmation=KoraAuth.workspaceCreateIntent({...f,storage:{getItem:k=>f.store.get(k)??null,setItem(k,v){if(JSON.parse(v).status==='confirmed')throw new Error('quota');f.store.set(k,v)}}});
+ await assert.rejects(failConfirmation(input,send),/WORKSPACE_CREATE_STORAGE/);assert.equal(sends,1);
+ assert.equal(JSON.parse(f.store.get(CREATE_KEY)).request_id,REQ);assert.equal(JSON.parse(f.store.get(CREATE_KEY)).status,'pending');
+ await run({...input,requestId:NEXT},async id=>{assert.equal(id,REQ);return send()});assert.equal(sends,2);
+ const before=f.store.get(CREATE_KEY);await assert.rejects(run(input,async()=>({success:true,organization:{id:OTHER}})),/WORKSPACE_CREATE_RECOVERY_REQUIRED/);assert.equal(f.store.get(CREATE_KEY),before);
+});
+
+test('creation intent serializes tabs and refuses second concurrent dispatch',async()=>{
+ let held=false,release,start;const calls=[];const f=intentFixture(new Map(),{lock:async(_key,fn)=>{if(held)throw Error('WORKSPACE_CREATE_BUSY');held=true;try{return await fn()}finally{held=false}}});
+ const run=KoraAuth.workspaceCreateIntent(f);const input={userId:U,requestId:REQ,details:['Business','metal','Main','ETB']};
+ const started=new Promise(r=>start=r);const waiting=new Promise(r=>release=r);
+ const p=run(input,async id=>{calls.push(id);start();await waiting;return resultOrg});await started;
+ await assert.rejects(run({...input,requestId:NEXT},async id=>{calls.push(id);return resultOrg}),/WORKSPACE_CREATE_BUSY/);
+ assert.deepEqual(calls,[REQ]);release();await p;
+ await run({...input,requestId:NEXT},async id=>{calls.push(id);return resultOrg});assert.deepEqual(calls,[REQ,REQ]);
+});
+
+test('verified bearer is pinned before dispatch; a changed account rejects response and does not confirm its creation',async()=>{
+ const f=fixture();await f.api.signInEmail('test@example.test','pw');const old=f.current;
+ f.client.rpc=(name,args)=>({setHeader(k,v){assert.equal(k,'Authorization');assert.equal(v,'Bearer '+old.access_token);f.calls.push(['pinned',name,args]);
+   f.setCurrent({...old,user:{id:OTHER},access_token:'OTHER_ACCESS',refresh_token:'OTHER_REFRESH'});return Promise.resolve({data:resultOrg,error:null});}});
+ await assert.rejects(f.api.workspaces.create(CREATE,U),/ACCOUNT_MISMATCH/);
+ assert.equal(JSON.parse(f.intentStore.get(CREATE_KEY)).status,'pending');
+ assert.equal(f.intentStore.has('korastock.workspace.create-intent.v1:'+OTHER),false);
+ assert.equal(f.calls.filter(x=>x[0]==='pinned').length,1);
+});
+
+test('stale form/account before dispatch refuses profile, create, join and workspace switch; raw create cannot bypass intent',async()=>{
+ const f=fixture({verifiedId:OTHER});f.setCurrent({user:{id:OTHER},access_token:'OTHER_ACCESS',refresh_token:'OTHER_REFRESH'});
+ for(const call of [()=>f.api.profile('Former user','team',U),()=>f.api.workspaces.create(CREATE,U),()=>f.api.workspaces.join('123456',U),()=>f.api.workspaces.activate(ORG,null,U),()=>f.api.workspaces.list(U)])await assert.rejects(call(),/ACCOUNT_MISMATCH/);
+ await assert.rejects(f.api.rpc('rpc_create_organization_workspace',{p_request_id:REQ}),/NO_ACCESS/);
+ assert.equal(f.calls.filter(x=>x[0]==='rpc').length,0);assert.equal(f.intentStore.size,0);
+ const g=fixture();await g.api.signInEmail('test@example.test','pw');let complete,start;
+ const started=new Promise(r=>start=r);g.auth.getUser=jwt=>{assert.equal(jwt,'SYNTHETIC_ACCESS');start();return new Promise(r=>complete=r)};
+ const p=g.api.workspaces.list(U),rejected=assert.rejects(p,/ACCOUNT_MISMATCH/);await started;
+ g.setCurrent({user:{id:OTHER},access_token:'OTHER_ACCESS',refresh_token:'OTHER_REFRESH'});complete({data:{user:{id:U}},error:null});await rejected;
+ assert.equal(g.calls.filter(x=>x[0]==='rpc').length,0);
+});
+
+test('actual pinned vendor fetch uses the pinned request header even if SDK current token changes',async()=>{
+ const {readFileSync}=await import('node:fs'),vm=await import('node:vm'),sent=[];
+ const context={console,Headers,Request,Response,URL,URLSearchParams,AbortController,TextEncoder,TextDecoder,setTimeout,clearTimeout,setInterval,clearInterval,crypto,atob,btoa,
+  WebSocket:class {constructor(){throw Error('Network disabled in fixture')}},
+  fetch:async(url,options)=>{const u=new URL(url);assert.equal(u.origin,PROJECT);assert.equal(u.pathname,'/rest/v1/rpc/rpc_test');sent.push(new Headers(options.headers).get('Authorization'));return new Response('{"success":true}',{status:200,headers:{'Content-Type':'application/json'}})}};
+ context.globalThis=context;vm.createContext(context);vm.runInContext(readFileSync(new URL('../vendor/supabase.min.js',import.meta.url),'utf8'),context);
+ const sdk=context.supabase.createClient(PROJECT,'sb_publishable_synthetic_fixture',{accessToken:async()=> 'SYNTHETIC_B',global:{fetch:context.fetch}});
+ const response=await sdk.rpc('rpc_test',{synthetic:true}).setHeader('Authorization','Bearer SYNTHETIC_A');
+ assert.equal(response.error,null);assert.equal(response.data.success,true);assert.deepEqual(sent,['Bearer SYNTHETIC_A']);
 });
